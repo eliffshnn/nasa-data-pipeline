@@ -1,14 +1,15 @@
 # M5 schedule — installed on Elif Şahin's MacBook (macOS cron, the machine's time zone is Europe/Istanbul, UTC+3).
-# Twice a day, 10:07 and 21:07 local (07:07Z and 18:07Z): NeoWs updates about once a day, so twice a day
-# stays within its terms (1,000 requests/hour per key; one run is ~350 requests) while a laptop that is
-# asleep at one of the two times still produces a run that day. Minute 7, not 0, to avoid the top of the hour.
+# Once a day at 08:30 local (05:30Z): NeoWs updates about once a day, so one run a day catches every
+# update and stays well within its terms (1,000 requests/hour per key; one run is ~350 requests).
+# 08:30, not 08:00, to stay away from the top of the hour.
 # The command is a script, so the line has no % to escape; it cds into the repository, calls the venv's
 # Python by full path and appends all output to logs/pipeline.log (cron shows output nowhere).
 # Install:  crontab ops/crontab.txt   (replaces the user's crontab)   ·   check: crontab -l
-# macOS: cron needs Full Disk Access (System Settings → Privacy & Security → Full Disk Access → /usr/sbin/cron),
-# if the repository is ever moved under ~/Desktop, ~/Documents or ~/Downloads (the repo is at ~/nasa-data-pipeline, which needs no extra access).
+# The laptop must be awake at 08:30: cron does not run during sleep and does not catch up afterwards.
+# macOS: cron needs Full Disk Access (System Settings → Privacy & Security → Full Disk Access → /usr/sbin/cron)
+# only if the repository is ever moved under ~/Desktop, ~/Documents or ~/Downloads.
 #
-# m  h     dom mon dow  command
-7    10,21 *   *   *    /Users/elif/nasa-data-pipeline/ops/run_pipeline.sh
+# m  h  dom mon dow  command
+30   8  *   *   *    /Users/elif/nasa-data-pipeline/ops/run_pipeline.sh
 # monitor.py on its own line, 20 minutes later (dead man's switch): it still runs if the pipeline line breaks.
-27   10,21 *   *   *    /Users/elif/nasa-data-pipeline/ops/monitor.sh
+50   8  *   *   *    /Users/elif/nasa-data-pipeline/ops/monitor.sh
