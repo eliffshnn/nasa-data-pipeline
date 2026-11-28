@@ -124,7 +124,7 @@ def count(con, table):
 
 def load(db_path=DEFAULT_DB, raw_dir=RAW):
     pathlib.Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    con = connect(db_path)
+    con = connect(db_path, create=True)  # load.py is the one step that builds the database
     con.executescript(SCHEMA.read_text(encoding="utf-8"))  # transaction'dan ÖNCE
     files, items = read_raw(raw_dir)
     stats = {"cleaned": 0}

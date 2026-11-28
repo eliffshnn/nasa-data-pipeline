@@ -145,3 +145,7 @@ data/raw/
 
 # Local SQLite database
 data/*.db
+# --- M5 pipeline (run log, cron output, lock) ---
+data/pipeline_log.db
+data/pipeline.lock
+logs/
