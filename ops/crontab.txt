@@ -5,11 +5,12 @@
 # The command is a script, so the line has no % to escape; it cds into the repository, calls the venv's
 # Python by full path and appends all output to logs/pipeline.log (cron shows output nowhere).
 # Install:  crontab ops/crontab.txt   (replaces the user's crontab)   ·   check: crontab -l
-# The laptop must be awake at 08:30: cron does not run during sleep and does not catch up afterwards.
+# The laptop must be awake from 08:30 to 09:30: cron does not run during sleep and does not catch up afterwards.
 # macOS: cron needs Full Disk Access (System Settings → Privacy & Security → Full Disk Access → /usr/sbin/cron)
 # only if the repository is ever moved under ~/Desktop, ~/Documents or ~/Downloads.
 #
 # m  h  dom mon dow  command
 30   8  *   *   *    /Users/elif/nasa-data-pipeline/ops/run_pipeline.sh
-# monitor.py on its own line, 20 minutes later (dead man's switch): it still runs if the pipeline line breaks.
-50   8  *   *   *    /Users/elif/nasa-data-pipeline/ops/monitor.sh
+# monitor.py on its own line, 60 minutes later (dead man's switch): it still runs if the pipeline line breaks.
+# 60 minutes because a normal run takes about 25 (ingest 24 min on 2026-11-29); 20 raised false alarms.
+30   9  *   *   *    /Users/elif/nasa-data-pipeline/ops/monitor.sh
