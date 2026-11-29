@@ -1,22 +1,36 @@
+"""Data-quality expectations as code: PASS / WARN / STOP (and INFO lines that are reported, not judged).
 
+    python src/validate.py [--run-time 2026-11-20T08:10Z]     # exit 1 if any STOP
+    python src/validate.py --self-test                         # makes each STOP fail on purpose
+
+M5 changes: one connect() (db.py); freshness measured from the pipeline's run time; volume of this run
+against typical scheduled runs (read from data/pipeline_log.db); no WARN that fires on every run
+(missingness has a threshold; coverage and timing are INFO). Last line: SUMMARY pass=.. warn=.. stop=..
+"""
+import re
 import shutil
 import sqlite3
+import statistics
 import sys
 import tempfile
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
+from db import DB_PATH, PROJECT_ROOT, connect, format_run_time, run_time_from_args
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DB_PATH = PROJECT_ROOT / "data" / "asteroids.db"
+LOG_DB = PROJECT_ROOT / "data" / "pipeline_log.db"
 
-
-def connect(db_path):
-    connection = sqlite3.connect(db_path)
-    connection.execute("PRAGMA foreign_keys = ON")
-    return connection
-
+# ---- thresholds (each justified in docs/pipeline.md, section 2)
+MISSING_SHARE_WARN = 0.02     # WARN if a cleaned column is more than 2% NULL. Today's highest is designation,
+                              # 0.66% (feed-only asteroids, M3 I-01); 2% is three times that, so only a real change fires.
+FRESHNESS_LIMIT_HOURS = 36    # newest retrieved_at no older than one daily interval + 12 h slack (same as monitor.py)
+VOLUME_HISTORY_RUNS = 14      # typical volume = median rows_added of the last 14 scheduled runs (two weeks, daily)
+VOLUME_MIN_HISTORY = 3        # fewer earlier scheduled runs than this: volume is reported, not judged
+VOLUME_FACTOR = 10            # WARN at zero rows added, or at ten times the typical run (M5 brief, 5.2)
+LOAD_STEP = "src/load.py"
+ROWS_ADDED = re.compile(r"\brows_added=(\d+)")
 
 def print_result(status, name, detail):
     print(f"[{status}] {name}: {detail}")
@@ -182,6 +196,7 @@ def check_foreign_keys(connection):
 
 def check_missingness(connection):
     print("  Missingness ratios:")
+    over = []
 
     for table, fields, sql in MISSINGNESS_SQL:
         total, *missing_counts = connection.execute(sql).fetchone()
@@ -194,61 +209,102 @@ def check_missingness(connection):
                 f"    {table}.{field}: "
                 f"{missing:,}/{total:,} ({ratio:.2%})"
             )
+            if ratio > MISSING_SHARE_WARN:
+                over.append(f"{table}.{field} {ratio:.2%}")
 
-    print_result(
-        "WARN",
-        "Missingness",
-        "Missing values are reported for data-quality review",
-    )
-    return "WARN"
+    if over:
+        print_result("WARN", "Missingness", f"above {MISSING_SHARE_WARN:.0%}: " + ", ".join(over))
+        return "WARN"
+
+    print_result("PASS", "Missingness", f"every cleaned column at most {MISSING_SHARE_WARN:.0%} NULL")
+    return "PASS"
 
 
-def check_coverage_and_freshness(connection):
-    print("  Approach coverage:")
-
+def report_coverage(connection):
+    """Coverage and timing are facts about the source (M3 I-02, I-03, I-04), not faults: reported as INFO
+    on every run, never as a WARN (a WARN that fires every run stops being read; docs/pipeline.md)."""
     coverage = connection.execute("""
         SELECT approach_coverage, COUNT(*)
         FROM asteroid_clean
         GROUP BY approach_coverage
         ORDER BY approach_coverage
     """).fetchall()
-
-    for label, count in coverage:
-        print(f"    {label}: {count:,}")
-
-    print("  Approach timing:")
-
     timing = connection.execute("""
         SELECT timing_flag, COUNT(*)
         FROM approach_clean
         GROUP BY timing_flag
         ORDER BY timing_flag
     """).fetchall()
+    print_result("INFO", "Coverage",
+                 "; ".join(f"{label} {count:,}" for label, count in coverage + timing))
+    return "INFO"
 
-    for label, count in timing:
-        print(f"    {label}: {count:,}")
 
-    latest_epoch = connection.execute("""
-        SELECT MAX(epoch_date_close_approach)
-        FROM approach_clean
+def parse_utc(text):
+    """'2026-10-17T13:32:21.602341Z' or '2026-11-29T05:30Z' -> aware datetime."""
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def check_freshness(connection, run_time):
+    """Newest retrieval in the M2 tables, measured from the pipeline's run time (not from the data itself)."""
+    newest = connection.execute("""
+        SELECT MAX(t) FROM (
+            SELECT MAX(retrieved_at) AS t FROM asteroids
+            UNION ALL SELECT MAX(retrieved_at) FROM orbits
+            UNION ALL SELECT MAX(retrieved_at) FROM approaches)
     """).fetchone()[0]
+    if newest is None:
+        print_result("STOP", "Freshness", "no data at all")
+        return "STOP"
+    age = (run_time - parse_utc(newest)).total_seconds() / 3600
+    detail = (f"newest retrieved_at {newest}, {age:.1f} h before run time {format_run_time(run_time)} "
+              f"(limit {FRESHNESS_LIMIT_HOURS} h)")
+    if age > FRESHNESS_LIMIT_HOURS:
+        print_result("WARN", "Freshness", detail)
+        return "WARN"
+    print_result("PASS", "Freshness", detail)
+    return "PASS"
 
-    if latest_epoch is not None:
-        latest_date = datetime.fromtimestamp(
-            latest_epoch / 1000,
-            tz=timezone.utc,
-        ).date()
 
-        print(f"  Latest approach date (UTC): {latest_date}")
-    else:
-        print("  Latest approach date: unavailable")
+def check_volume(run_time):
+    """Rows added by this run's load.py, against the median of earlier scheduled runs (from the run log)."""
+    run_time_text = format_run_time(run_time)
+    if not LOG_DB.exists():
+        print_result("INFO", "Volume", "no run log (run outside run_pipeline.py); not judged")
+        return "INFO"
+    log = sqlite3.connect("file:" + quote(LOG_DB.as_posix()) + "?mode=ro", uri=True)
+    with closing(log):
+        current = log.execute("""
+            SELECT detail, trigger FROM pipeline_run
+            WHERE step = :step AND run_time = :run_time AND exit_code = 0
+            ORDER BY started_at DESC LIMIT 1
+        """, {"step": LOAD_STEP, "run_time": run_time_text}).fetchone()
+        history = log.execute("""
+            SELECT detail FROM pipeline_run
+            WHERE step = :step AND exit_code = 0 AND trigger = 'schedule' AND run_time < :run_time
+            ORDER BY run_time DESC LIMIT :n
+        """, {"step": LOAD_STEP, "run_time": run_time_text, "n": VOLUME_HISTORY_RUNS}).fetchall()
 
-    print_result(
-        "WARN",
-        "Coverage and freshness",
-        "Coverage, timing, and latest approach date reported for review",
-    )
-    return "WARN"
+    if current is None:
+        print_result("INFO", "Volume", f"no load.py row for run time {run_time_text} in the log; not judged")
+        return "INFO"
+    found = ROWS_ADDED.search(current[0] or "")
+    if not found:
+        print_result("WARN", "Volume", f"load.py's log line has no rows_added=: {current[0]!r}")
+        return "WARN"
+    added = int(found.group(1))
+    past = [int(m.group(1)) for (d,) in history if (m := ROWS_ADDED.search(d or ""))]
+    if current[1] != "schedule" or len(past) < VOLUME_MIN_HISTORY:
+        why = "manual run" if current[1] != "schedule" else f"only {len(past)} earlier scheduled runs"
+        print_result("INFO", "Volume", f"rows_added={added:,}; {why}, not judged")
+        return "INFO"
+    typical = statistics.median(past)
+    detail = f"rows_added={added:,}, typical {typical:,.0f} (median of {len(past)} scheduled runs)"
+    if added == 0 or (typical > 0 and added >= VOLUME_FACTOR * typical):
+        print_result("WARN", "Volume", detail + f"; zero or at least {VOLUME_FACTOR}x typical")
+        return "WARN"
+    print_result("PASS", "Volume", detail)
+    return "PASS"
 
 
 def check_project_specific(connection):
@@ -290,9 +346,10 @@ def check_project_specific(connection):
     return "PASS"
 
 
-def run_validation(db_path):
+def run_validation(db_path, run_time=None):
+    run_time = run_time or run_time_from_args([])
     print("\n" + "=" * 60)
-    print("NASA ASTEROID DATA PIPELINE - M3 VALIDATION")
+    print(f"NASA ASTEROID DATA PIPELINE - VALIDATION · run time {format_run_time(run_time)}")
     print("=" * 60)
 
     # closing() ensures the SQLite connection is closed on Windows.
@@ -302,27 +359,29 @@ def run_validation(db_path):
             check_impossible_values(connection),
             check_foreign_keys(connection),
             check_missingness(connection),
-            check_coverage_and_freshness(connection),
+            check_freshness(connection, run_time),
             check_project_specific(connection),
+            report_coverage(connection),
         ]
+    results.append(check_volume(run_time))
 
     print("\n" + "-" * 60)
     print("VALIDATION SUMMARY")
     print("-" * 60)
 
-    for status in ("PASS", "WARN", "STOP"):
+    for status in ("PASS", "WARN", "STOP", "INFO"):
         print(f"{status}: {results.count(status)}")
 
     if "STOP" in results:
-        print("\nSTATUS: STOP")
-        return 1
-
-    if "WARN" in results:
-        print("\nSTATUS: PASS WITH WARNINGS")
+        status, code = "STOP", 1
+    elif "WARN" in results:
+        status, code = "PASS WITH WARNINGS", 0
     else:
-        print("\nSTATUS: PASS")
-
-    return 0
+        status, code = "PASS", 0
+    print(f"\nSTATUS: {status}")
+    print(f"SUMMARY pass={results.count('PASS')} warn={results.count('WARN')} stop={results.count('STOP')} "
+          f"info={results.count('INFO')} status={status.replace(' ', '_')}")
+    return code
 
 
 def run_self_test():
@@ -374,7 +433,7 @@ def run_self_test():
             shutil.copy2(DB_PATH, temp_db)
 
             # Close the mutation connection before validation starts.
-            with closing(sqlite3.connect(temp_db)) as connection:
+            with closing(connect(temp_db)) as connection:
                 connection.executescript(mutation)
                 connection.commit()
 
@@ -404,6 +463,8 @@ def run_self_test():
 
 
 if __name__ == "__main__":
+    RUN_TIME = run_time_from_args()  # the pipeline's clock (default now); freshness is measured from it
+
     if not DB_PATH.exists():
         print(f"ERROR: Database not found: {DB_PATH}")
         sys.exit(1)
@@ -411,4 +472,4 @@ if __name__ == "__main__":
     if "--self-test" in sys.argv:
         sys.exit(run_self_test())
 
-    sys.exit(run_validation(DB_PATH))
+    sys.exit(run_validation(DB_PATH, RUN_TIME))
