@@ -55,7 +55,15 @@ flowchart LR
 
 ### Where ingest starts, overlap and lateness, source memory — *Rana*
 
-_To be written._
+**Starting point and source memory.** The Feed ingestion uses the date ranges recorded in the existing raw Feed filenames as its source memory. It merges the previously retrieved ranges and identifies missing intervals instead of relying solely on the last successful run. This allows the ingestion process to recover gaps in the stored coverage.
+
+**Overlap.** A 2-day overlap is applied to the most recent Feed coverage to re-fetch recent dates and reduce the risk of missing updates. This is a conservative operational choice; the available retrieval observations do not establish that 2 days is a measured or guaranteed update-latency window.
+
+**Catch-up and request limits.** The ingestion process limits its catch-up search to 30 days per run. Missing intervals within that window are identified and retrieved in chunks of up to 7 days, respecting the NASA NeoWs Feed endpoint's date-range limitation. Gaps older than the catch-up window are reported rather than automatically recovered in the same run.
+
+**Historical retrieval evidence.** On November 28, 2026, the ingestion process retrieved and saved Feed files covering October 30 through November 28, 2026, in five date-range chunks. The saved files contained records for the requested ranges. This demonstrates successful retrieval of historical Feed data within the tested period, but it does not establish complete historical availability for all dates.
+
+**Observed retrieval timing.** Raw Feed files retrieved on October 17 and November 28 provide retrieval timestamps and the date ranges covered by the responses. These observations demonstrate retrieval and storage at those times, but they are not sufficient to measure NASA's data-update latency directly. Therefore, the 2-day overlap is documented as a design decision rather than an empirically established latency guarantee.
 
 ### Load strategy, version rule, cleaning and backfill — *Burak*
 
@@ -156,7 +164,7 @@ wrapper outside the repository. The replacement was a step that only calls `time
 |---|---|---|---|
 | Hung step | sleep step sleeps 30 s with a 3 s timeout | runner exits 124, `validate.py` does not run | exit **124**; row `exit_code 124`, `detail "timeout after 3.0 s; …"`; no row for `validate.py` ✅ |
 | Two runs at once | first run sleeps 8 s; `run_pipeline.py --skip-ingest` started 2 s later | second exits 75 and runs no step | second exit **75**, `PIPELINE NOT STARTED: another run is in progress`, no rows; first run finished `PIPELINE OK`; lock removed ✅ |
-| Stale lock | `data/pipeline.lock` written with PID 99999 (no such process), then a run | lock is removed with a message, run goes ahead | `removing stale lock of process 99999…`, `PIPELINE OK` ✅ |
+| Stale lock | `data/pipeline.lock` written with PID 99999 (no such process), then a run | lock is removed with a message, run goes ahead | `removing stale lock of process 99999…`, `PIPELINE OK` |
 
 ```text
 run_id   | run_time          | step                  | exit_code | detail
@@ -167,7 +175,7 @@ run_id   | run_time          | step                  | exit_code | detail
 
 ### Schedule and run log summary — *Elif*
 
-_To be filled in after 7 days of scheduled runs. The schedule was installed on 2026-11-28 (the first
+_After 7 days of scheduled runs, this section will be completed. The schedule was installed on 2026-11-28 (the first
 version pointed to an old path and never ran; it was fixed the same day). It was then changed from twice
 a day to once a day at 08:30, so the first scheduled run is 2026-11-29 08:30._
 
@@ -228,7 +236,15 @@ _To be added on the day of the m5 tag._
 
 ### Rana's drill (wrong API key) · Burak's drills (step failure, old file reloaded)
 
-_To be written._
+#### Rana — Wrong API key drill
+
+The ingestion step was tested with a missing NASA API key. It reported the authentication configuration error and exited with code 1. This confirmed that ingestion fails explicitly rather than silently continuing without credentials. Full failure propagation through the pipeline runner is to be verified separately.
+
+| Drill | Expected | Result |
+|---|---|---|
+| Missing NASA API key | Ingestion reports the error and exits non-zero | Exit code 1; error reported; confirmed at the ingestion level |
+
+_Burak's drills (step failure, old file reloaded) to be written._
 
 ## 5. What can still go wrong
 
@@ -245,3 +261,7 @@ _To be written._
 * **A move or rename of the repository silently stops cron**, because the crontab uses absolute paths.
   This happened on the first day. After a move, edit `ops/crontab.txt` and run `crontab ops/crontab.txt`
   again.
+* **NASA API authentication failure.** If the API key is missing or invalid, ingestion cannot retrieve new data. The ingestion step reports the error and exits with a non-zero code. A failed ingestion prevents the later pipeline steps from proceeding when executed through the runner.
+* **Incomplete historical recovery.** The ingestion process only attempts automatic catch-up within its configured 30-day window. Older missing date ranges are reported but may remain unrecovered.
+* **Late changes outside the overlap.** If NASA modifies a previously retrieved record outside the 2-day overlap period, that change may not be detected by a regular run unless the affected date is fetched again.
+* **Interrupted or unavailable API requests.** Rate limits, authentication failures, timeouts or server errors may prevent some Feed requests from completing. Retries help with temporary failures, but persistent errors can leave date-range gaps to be recovered in a later run.
