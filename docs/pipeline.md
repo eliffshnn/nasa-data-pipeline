@@ -44,7 +44,7 @@ flowchart LR
   "--run-time", T], timeout=…)`, so a step that crashes or hangs cannot take the runner down with it.
 * **One clock.** The runner fixes the run time `T` once (default: now, rounded to the minute) and passes
   the same value to every step. Steps are to read it with `db.run_time_from_args()` and base every "since",
-  "last N days" or "today" decision on it (as of 2026-11-29 no step does yet). `datetime.now()` is only for log timestamps.
+  "last N days" or "today" decision on it (as of 2026-11-29 only ingest does). `datetime.now()` is only for log timestamps.
 * **The steps are strictly ordered.** If a step exits with a non-zero code, the runner stops there and none
   of the later steps run.
 * **The monitor is not part of the run.** It has its own cron line 60 minutes after each run starts and only
@@ -88,9 +88,9 @@ by its full path and append all output to a file, because cron shows output nowh
 short `PATH` in the home folder.
 
 **Backfill.** `python src/run_pipeline.py --skip-ingest --run-time <T>` rebuilds from every raw file on
-disk. It does not yet recreate the tables as they were at `T`, because the steps do not read
-`--run-time` so far. Ingest still fetches only the last 7 days; catching up from the last successful
-fetch is the ingest change in section 2.
+disk. It does not yet recreate the tables as they were at `T`, because load, clean and validate do not read
+`--run-time` so far. A full run (with ingest) fetches the feed days missing from the last 30 days up to
+`T`, in requests of at most 7 days (section 2).
 
 ### Exit codes
 
@@ -238,8 +238,8 @@ _To be written._
   the same machine.
 * **The Gaps check cannot see a gap that is still open.** It compares runs that exist. Until the next run,
   a stopped pipeline is caught by Last success, Completeness and Freshness instead.
-* **An exit code of 0 from ingest does not yet mean the fetch worked.** `ingest.py` counts failed
-  requests and continues, so until that is fixed a run with no feed can be logged as a success.
+* **A gap older than 30 days is not filled.** Ingest looks back 30 days and only warns about older gaps
+  (2026-10-18 to 2026-10-31 on 2026-11-30), so that WARN appears in every run.
 * **The monitor can only raise an alarm in a log file.** `logs/monitor.log` has to be read; nothing
   sends a notification.
 * **A move or rename of the repository silently stops cron**, because the crontab uses absolute paths.
