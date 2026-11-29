@@ -1,11 +1,20 @@
-"""data/raw/*.json -> SQLite. API'ye istek atmaz. Çalıştırma: python src/load.py"""
+"""data/raw/*.json -> SQLite. API'ye istek atmaz. Çalıştırma: python src/load.py [--run-time 2026-11-20T08:10Z]
+
+M5: full reload. Every run reads every raw file again and upserts it; the newest version of a record
+(latest retrieved_at, taken from the file name) wins whatever order the files are read in, and the guard
+`WHERE excluded.retrieved_at > <table>.retrieved_at` stops an older file from undoing a newer value.
+Loading makes no time-based decision, so --run-time is read (to accept the runner's clock) and only printed.
+Last line: SUMMARY rows_added=... (read by validate.py's volume check from the run log).
+"""
 import json
 import math
 import pathlib
 import re
+import sys
+import time
 from datetime import datetime, timedelta
 
-from db import PROJECT_ROOT as ROOT, DB_PATH as DEFAULT_DB, connect
+from db import PROJECT_ROOT as ROOT, DB_PATH as DEFAULT_DB, connect, format_run_time, run_time_from_args
 
 RAW = ROOT / "data" / "raw"
 SCHEMA = ROOT / "sql" / "schema.sql"
@@ -123,6 +132,7 @@ def count(con, table):
 
 
 def load(db_path=DEFAULT_DB, raw_dir=RAW):
+    started = time.perf_counter()
     pathlib.Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     con = connect(db_path, create=True)  # load.py is the one step that builds the database
     con.executescript(SCHEMA.read_text(encoding="utf-8"))  # transaction'dan ÖNCE
@@ -165,6 +175,7 @@ def load(db_path=DEFAULT_DB, raw_dir=RAW):
             if k not in ev_best or ra > ev_best[k][0]:
                 ev_best[k] = (ra, ca)
 
+    changes0 = con.total_changes
     with con:  # tek transaction: hata olursa hepsi geri alınır
         n0 = {t: count(con, t) for t in ("asteroids", "orbits", "approaches", "quarantine")}
 
@@ -184,7 +195,7 @@ def load(db_path=DEFAULT_DB, raw_dir=RAW):
                        diameter_min_km = excluded.diameter_min_km,
                        diameter_max_km = excluded.diameter_max_km,
                        retrieved_at = excluded.retrieved_at
-                   WHERE excluded.retrieved_at >= asteroids.retrieved_at""",
+                   WHERE excluded.retrieved_at > asteroids.retrieved_at""",
                 {"sid": sid, "name": a.get("name"), "des": to_text(des_best.get(sid, (None, None))[1]),
                  "h": to_float(a.get("absolute_magnitude_h"), stats),
                  "haz": to_bool(a.get("is_potentially_hazardous_asteroid"), stats),
@@ -238,7 +249,7 @@ def load(db_path=DEFAULT_DB, raw_dir=RAW):
                        orbit_uncertainty = excluded.orbit_uncertainty,
                        orbit_determination_date = excluded.orbit_determination_date,
                        retrieved_at = excluded.retrieved_at
-                   WHERE excluded.retrieved_at >= orbits.retrieved_at""", p)
+                   WHERE excluded.retrieved_at > orbits.retrieved_at""", p)
 
         for (sid, ep, body), (ra, ca) in ev_best.items():
             row = con.execute("SELECT asteroid_key FROM asteroids WHERE source_id = ?", (sid,)).fetchone()
@@ -267,7 +278,7 @@ def load(db_path=DEFAULT_DB, raw_dir=RAW):
                        relative_velocity_km_s = excluded.relative_velocity_km_s,
                        miss_distance_km = excluded.miss_distance_km,
                        retrieved_at = excluded.retrieved_at
-                   WHERE excluded.retrieved_at >= approaches.retrieved_at""",
+                   WHERE excluded.retrieved_at > approaches.retrieved_at""",
                 {"k": row[0], "ep": ep, "d": date, "full": full,
                  "v": to_float((ca.get("relative_velocity") or {}).get("kilometers_per_second"), stats),
                  "md": to_float((ca.get("miss_distance") or {}).get("kilometers"), stats),
@@ -279,6 +290,7 @@ def load(db_path=DEFAULT_DB, raw_dir=RAW):
 
         n1 = {t: count(con, t) for t in n0}
 
+    changes = con.total_changes - changes0  # rows inserted + rows updated in this run
     fk = con.execute("PRAGMA foreign_key_check").fetchall()
     con.close()
 
@@ -292,8 +304,17 @@ def load(db_path=DEFAULT_DB, raw_dir=RAW):
     print(f"quarantined: {n1['quarantine']:,} in table ({n1['quarantine'] - n0['quarantine']:+d} this run)")
     print(f"foreign_key_check: {'OK' if not fk else 'FAILED ' + str(fk)}")
     print("STATUS: COMPLETE" if not fk else "STATUS: FAILED")
-    return n1
+    added = {t: n1[t] - n0[t] for t in n1}
+    rows_added = added["asteroids"] + added["orbits"] + added["approaches"]
+    rows_updated = changes - rows_added - added["quarantine"]  # upserts that replaced an older version
+    print(f"SUMMARY rows_added={rows_added} rows_updated={rows_updated} asteroids={added['asteroids']:+d} "
+          f"orbits={added['orbits']:+d} approaches={added['approaches']:+d} quarantined={added['quarantine']:+d} "
+          f"files={len(files)} seconds={time.perf_counter() - started:.1f}")
+    return n1, bool(fk)
 
 
 if __name__ == "__main__":
-    load()
+    RUN_TIME = run_time_from_args()  # the runner's clock; loading makes no time-based decision
+    print(f"run time: {format_run_time(RUN_TIME)}")
+    _, fk_failed = load()
+    sys.exit(1 if fk_failed else 0)

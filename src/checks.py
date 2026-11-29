@@ -22,9 +22,12 @@ from db import DB_PATH, connect
 from load import RAW, load
 
 
-def opened(path):
-    """connect() that is really closed after the with-block (needed on Windows)."""
-    return contextlib.closing(connect(path))
+def opened(path, create=False):
+    """connect() that is really closed after the with-block (needed on Windows).
+
+    create=True only for the empty databases the atomicity check builds on purpose (M5: connect() refuses
+    to create a database silently)."""
+    return contextlib.closing(connect(path, create=create))
 
 TABLES = ("asteroids", "orbits", "approaches", "quarantine")
 
@@ -168,7 +171,7 @@ def check_idempotence(db_copy):
 def check_atomicity(workdir):
     # (a) a failure in the middle of writing must roll back everything already written
     db = workdir / "atomicity.db"
-    with opened(db) as con:
+    with opened(db, create=True) as con:
         con.executescript(Path(RAW).parents[1].joinpath("sql", "schema.sql").read_text(encoding="utf-8"))
         con.execute("CREATE TRIGGER fail_mid_load BEFORE INSERT ON approaches "
                     "WHEN (SELECT COUNT(*) FROM approaches) >= 1000 "

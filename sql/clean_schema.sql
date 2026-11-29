@@ -89,7 +89,10 @@ CREATE TABLE IF NOT EXISTS orbit_clean (
     orbit_uncertainty_raw TEXT,
     orbit_uncertainty INTEGER CHECK (orbit_uncertainty BETWEEN 0 AND 9),
     orbit_uncertainty_flag TEXT NOT NULL CHECK (orbit_uncertainty_flag IN (
-        'ok', 'missing_not_reported', 'invalid_not_a_code'))
+        'ok', 'missing_not_reported', 'invalid_not_a_code')),
+
+    -- carried unchanged from orbits (I-14, M5): NASA's orbit class, the main confounder found in M4
+    orbit_class_type TEXT
 ) STRICT;
 
 -- 3. Cleaned approaches: one row per row of approaches
@@ -111,7 +114,7 @@ CREATE TABLE IF NOT EXISTS approach_clean (
     relative_velocity_km_s_flag TEXT NOT NULL CHECK (relative_velocity_km_s_flag IN (
         'ok', 'missing_not_reported', 'invalid_out_of_range', 'unusual_high', 'unusual_low')),
 
-    -- row-level: observed (on or before the retrieval date) or a NASA prediction
+    -- row-level: past (on or before the date of the pipeline run time, --run-time) or a NASA prediction
     timing_flag TEXT NOT NULL CHECK (timing_flag IN ('past', 'predicted')),
 
     PRIMARY KEY (asteroid_key, epoch_date_close_approach, orbiting_body_raw),

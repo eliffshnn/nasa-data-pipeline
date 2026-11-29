@@ -4,7 +4,11 @@ Reads only the M2 tables and the committed CSVs in data/mappings/; never the raw
 Never writes to an M2 table: a fingerprint of every M2 table is taken before and after, and the run fails if they differ.
 The cleaned tables are rebuilt from scratch inside one transaction, so a run is idempotent and atomic.
 
-Run from the repository root:  python src/load.py && python src/clean.py
+Run from the repository root:  python src/load.py && python src/clean.py [--run-time 2026-11-20T08:10Z]
+
+M5: the one time-based decision, timing_flag ('past' or 'predicted'), uses the pipeline's clock (--run-time,
+default now), never datetime.now() or the data itself, so two runs with the same --run-time and the same
+M2 tables produce identical tables. Last line: SUMMARY ... (written to the run log by the runner).
 """
 import csv
 import hashlib
@@ -14,7 +18,7 @@ import sys
 from collections import Counter, defaultdict
 
 import clean_config as C
-from db import DB_PATH, PROJECT_ROOT as ROOT, connect
+from db import DB_PATH, PROJECT_ROOT as ROOT, connect, format_run_time, run_time_from_args
 
 CLEAN_SCHEMA = ROOT / "sql" / "clean_schema.sql"
 MAPPINGS = ROOT / "data" / "mappings"
@@ -107,7 +111,8 @@ def designation_from_name(name):
 
 # ------------------------------------------------------------------ build
 
-def build(con):
+def build(con, run_date):
+    """run_date: 'YYYY-MM-DD' of the pipeline's clock; approaches after it are NASA predictions."""
     summary = {"unmatched": []}
 
     # ---- mapping tables from the committed CSVs
@@ -127,7 +132,6 @@ def build(con):
                          "semi_major_axis, perihelion_distance, minimum_orbit_intersection, orbit_uncertainty "
                          "FROM orbits").fetchall()
     moid_of = {o[1]: o[7] for o in orbits}
-    retrieval_date = con.execute("SELECT MAX(retrieved_at) FROM asteroids").fetchone()[0][:10]
 
     # ---- identity: resolve before any statistic
     resolved = {k: k for k, *_ in ast}
@@ -206,15 +210,15 @@ def build(con):
         m_c, m_f = clean_value(moid, [("invalid_negative", moid is not None and moid < 0)])
         code = int(unc) if unc is not None and unc.strip().isdigit() else None
         u_c, u_f = clean_value(unc, [("invalid_not_a_code", code not in C.UNCERTAINTY_CODES)])
-        rows.append({"ok": ok_, "k": k, "e_raw": e, "e": e_c, "e_f": e_f, "i_raw": i, "i": i_c, "i_f": i_f,
+        rows.append({"ok": ok_, "k": k, "cls": cls, "e_raw": e, "e": e_c, "e_f": e_f, "i_raw": i, "i": i_c, "i_f": i_f,
                      "a_raw": a, "a": a_c, "a_f": a_f, "m_raw": moid, "m": m_c, "m_f": m_f,
                      "u_raw": unc, "u": code if u_c is not None else None, "u_f": u_f})
     con.executemany(
         "INSERT INTO orbit_clean (orbit_key, asteroid_key, eccentricity_raw, eccentricity, eccentricity_flag, "
         "inclination_raw, inclination, inclination_flag, semi_major_axis_raw, semi_major_axis, semi_major_axis_flag, "
         "minimum_orbit_intersection_raw, minimum_orbit_intersection, minimum_orbit_intersection_flag, "
-        "orbit_uncertainty_raw, orbit_uncertainty, orbit_uncertainty_flag) "
-        "VALUES (:ok, :k, :e_raw, :e, :e_f, :i_raw, :i, :i_f, :a_raw, :a, :a_f, :m_raw, :m, :m_f, :u_raw, :u, :u_f)",
+        "orbit_uncertainty_raw, orbit_uncertainty, orbit_uncertainty_flag, orbit_class_type) "
+        "VALUES (:ok, :k, :e_raw, :e, :e_f, :i_raw, :i, :i_f, :a_raw, :a, :a_f, :m_raw, :m, :m_f, :u_raw, :u, :u_f, :cls)",
         rows)
     summary["orbit_clean"] = rows
 
@@ -247,7 +251,7 @@ def build(con):
                                    (unusual(v, body, v_st), True)])
         rows.append({"k": k, "ep": ep, "body_raw": body, "body": name, "b_f": b_f,
                      "d_raw": d, "d": d_c, "d_f": d_f, "v_raw": v, "v": v_c, "v_f": v_f,
-                     "t": "past" if date <= retrieval_date else "predicted"})
+                     "t": "past" if date <= run_date else "predicted"})
     con.executemany(
         "INSERT INTO approach_clean (asteroid_key, epoch_date_close_approach, orbiting_body_raw, orbiting_body, "
         "orbiting_body_flag, miss_distance_km_raw, miss_distance_km, miss_distance_km_flag, "
@@ -299,15 +303,27 @@ def report(con, s):
     print("unmatched mapping entries:", ", ".join(s["unmatched"]) if s["unmatched"] else "none")
 
 
+def add_missing_columns(con):
+    """CREATE TABLE IF NOT EXISTS does not change a table built by an older clean.py; add new columns once."""
+    have = {row[1] for row in con.execute("PRAGMA table_info(orbit_clean)")}
+    if "orbit_class_type" not in have:  # I-14 (M5): orbit class carried into orbit_clean
+        con.execute("ALTER TABLE orbit_clean ADD COLUMN orbit_class_type TEXT")
+
+
 def main():
+    run_time = run_time_from_args()
+    run_date = format_run_time(run_time)[:10]
+    print(f"run time: {format_run_time(run_time)} (approaches after {run_date} are flagged 'predicted')")
     con = connect(DB_PATH)
+    summary, error = None, None
     try:
         con.executescript(CLEAN_SCHEMA.read_text(encoding="utf-8"))  # CREATE ... IF NOT EXISTS, before the transaction
+        add_missing_columns(con)
         before = m2_fingerprint(con)
         with con:  # one transaction: on any error nothing of this run is kept
             for sql in CLEAR:
                 con.execute(sql)
-            summary = build(con)
+            summary = build(con, run_date)
         after = m2_fingerprint(con)
         report(con, summary)
         fk = con.execute("PRAGMA foreign_key_check").fetchall()
@@ -317,12 +333,22 @@ def main():
         print("row counts equal raw:", "OK" if not mismatch else "FAILED " + str(mismatch))
         print("foreign_key_check:", "OK" if not fk else "FAILED " + str(fk[:5]))
         ok = before == after and not mismatch and not fk
-    except Exception as exc:  # report, then fail loudly
-        print(f"ERROR: {type(exc).__name__}: {exc}")
+    except Exception as exc:  # report, then fail loudly (exit 1 below)
+        error = f"{type(exc).__name__}: {exc}"
+        print(f"ERROR: {error}")
         ok = False
     finally:
         con.close()
     print("STATUS: COMPLETE" if ok else "STATUS: FAILED")
+    if summary:
+        flagged = sum(r[f] not in ("ok",) for r in summary["orbit_clean"] for f in ("e_f", "i_f", "a_f", "m_f", "u_f")) \
+            + sum(r[f] != "ok" for r in summary["approach_clean"] for f in ("d_f", "v_f"))
+        print(f"SUMMARY asteroid_clean={len(summary['asteroid_clean'])} orbit_clean={len(summary['orbit_clean'])} "
+              f"approach_clean={len(summary['approach_clean'])} flagged_values={flagged} "
+              f"predicted={sum(r['t'] == 'predicted' for r in summary['approach_clean'])} "
+              f"unmatched_mappings={len(summary['unmatched'])} ok={int(ok)}")
+    else:  # nothing of this run was kept (the transaction rolled back)
+        print(f"SUMMARY error={error!r} ok=0")
     sys.exit(0 if ok else 1)
 
 
