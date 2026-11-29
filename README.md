@@ -947,6 +947,31 @@ jupyter nbconvert --to notebook --execute --inplace notebooks/m4_eda.ipynb
 
 ---
 
+## Pipeline — M5
+
+From M5 onward one command runs every step in order, ingest → load → clean → validate. Each step runs
+as its own process with a timeout, and all of them share one run time. The runner stops at the first
+step that fails and exits with that step's code. Every step that runs is written to
+`data/pipeline_log.db`.
+
+```bash
+python src/run_pipeline.py                                   # full run, run time = now
+python src/run_pipeline.py --skip-ingest                     # rebuild from data/raw, no network
+python src/run_pipeline.py --run-time 2026-11-20T08:10Z      # a given run time (backfill / reproduce)
+python src/monitor.py                                        # PASS / ALARM for 4 checks; exit 1 on ALARM
+```
+
+| | |
+|---|---|
+| Schedule | cron, once a day at 08:30 local time, from `ops/crontab.txt` (`crontab ops/crontab.txt`) |
+| Monitor | its own cron line at 09:30: last success, gaps, completeness, freshness |
+| Exit codes | 0 OK · step's own code on failure · 75 another run in progress · 124 step timed out |
+| Logs | `data/pipeline_log.db` (table `pipeline_run`), `logs/pipeline.log`, `logs/monitor.log` |
+
+Graph, design decisions, operations, evidence and known risks are in [`docs/pipeline.md`](docs/pipeline.md).
+
+---
+
 ## Team
 
 
