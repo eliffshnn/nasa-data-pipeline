@@ -44,7 +44,7 @@ flowchart LR
   "--run-time", T], timeout=…)`, so a step that crashes or hangs cannot take the runner down with it.
 * **One clock.** The runner fixes the run time `T` once (default: now, rounded to the minute) and passes
   the same value to every step. Steps are to read it with `db.run_time_from_args()` and base every "since",
-  "last N days" or "today" decision on it (as of 2026-11-29 only ingest does). `datetime.now()` is only for log timestamps.
+  "last N days" or "today" decision on it (all four do since 2026-11-29). `datetime.now()` is only for log timestamps.
 * **The steps are strictly ordered.** If a step exits with a non-zero code, the runner stops there and none
   of the later steps run.
 * **The monitor is not part of the run.** It has its own cron line 60 minutes after each run starts and only
@@ -67,7 +67,73 @@ flowchart LR
 
 ### Load strategy, version rule, cleaning and backfill — *Burak*
 
-_To be written._
+| Decision | Our choice | Why |
+|---|---|---|
+| Loading | **full reload**: every run reads every file in `data/raw/` and upserts it | simple and correct: no manifest that can drift from the data, and a file that lands late (or twice) is picked up by the next run |
+| Version rule | `retrieved_at` from the file name; the newest version of a record wins | NeoWs has no version stamp or last-modified time per record; the file name's UTC timestamp is the only "when" we have |
+| Guarded upsert | `ON CONFLICT … DO UPDATE … WHERE excluded.retrieved_at > <table>.retrieved_at` in `asteroids`, `orbits`, `approaches` | an older file re-read after a newer one cannot undo the newer value (drill below); `>` and not `>=`, so re-loading the same file changes nothing |
+| Cleaning | **full rebuild** of the cleaned layer in one transaction on every run | every flag (robust z per orbit class / body, identity, coverage) is computed on the whole history, so batch boundaries cannot change it. Old flags *can* change as history grows (a new extreme moves a median); that is intended |
+| The clock | `--run-time` (default now), read by every step with `db.run_time_from_args()` | the only time-based decision after ingest is `timing_flag` (`past` / `predicted`): an approach is `past` if its date is on or before the run time's date. It used to be the newest `retrieved_at` in the data; now it is the run time, so the same `--run-time` gives the same flags |
+
+**Full reload cost.** Measured on 2026-11-29 with 360 raw files (75 MB): `load.py` 2.8–3.0 s, `clean.py` about 2 s.
+Load time grows with the number of files (about 8 ms per file). Each daily run adds about 351 files
+(250 browse pages are fetched again every day), so load gets about 3 s slower per day: about a minute after
+three weeks, and it would reach its 600 s timeout after roughly 200 days. **When it stops being acceptable:**
+at about a minute per run (three to four weeks). The fix then is a manifest table of loaded files, written in
+the same transaction as the rows, or pruning browse files that a newer copy of the same page supersedes.
+
+**Reproducible.** Two fresh builds (`run_pipeline.py --skip-ingest --run-time 2026-11-29T05:30Z`, each in
+its own copy of the repository with the same raw files) gave identical tables, compared row by row:
+
+```text
+same  approach_clean           rows 150936 / 150936   sha256 1d819e59ede965d1 / 1d819e59ede965d1
+same  approaches               rows 150936 / 150936   sha256 c562272392d913cd / c562272392d913cd
+same  asteroid_clean           rows 5033 / 5033   sha256 5e637bbfd1ac7599 / 5e637bbfd1ac7599
+same  asteroid_identity_map    rows 3 / 3   sha256 e4fa177c0e817ab1 / e4fa177c0e817ab1
+same  asteroids                rows 5033 / 5033   sha256 04e49918f41c0a4c / 04e49918f41c0a4c
+same  body_alias_map           rows 6 / 6   sha256 cf0634c338edbf0c / cf0634c338edbf0c
+same  orbit_clean              rows 5000 / 5000   sha256 511113f6a4653e4f / 511113f6a4653e4f
+same  orbits                   rows 5000 / 5000   sha256 00c24f8e7c58421e / 00c24f8e7c58421e
+same  quarantine               rows 0 / 0   sha256 e3b0c44298fc1c14 / e3b0c44298fc1c14
+ALL TABLES IDENTICAL
+```
+
+**Backfill.** Load and clean are full rebuilds, so a backfill is one command:
+`python src/run_pipeline.py --skip-ingest --run-time <T>`. After a change to how `load.py` *transforms* a
+value, delete `data/asteroids.db` first: the guard keeps rows whose `retrieved_at` has not changed, so a
+re-run on an existing database would not apply the new transformation (a deliberate consequence of `>`).
+Rebuilding from scratch with the same raw files and the same `--run-time` gives identical tables (above).
+
+**Step summaries** (the runner writes them to `pipeline_run.detail`):
+
+| Step | Last line |
+|---|---|
+| `load.py` | `SUMMARY rows_added=… rows_updated=… asteroids=+… orbits=+… approaches=+… quarantined=+… files=… seconds=…` |
+| `clean.py` | `SUMMARY asteroid_clean=… orbit_clean=… approach_clean=… flagged_values=… predicted=… unmatched_mappings=… ok=1` (or `error=… ok=0`) |
+| `validate.py` | `SUMMARY pass=… warn=… stop=… info=… status=…` |
+
+**`validate.py` in M5** (thresholds are constants at the top of the file):
+
+| Check | Level | Threshold and reason |
+|---|---|---|
+| Row counts, impossible values, foreign keys | STOP | unchanged from M3 (`--self-test` still makes each one fail) |
+| Missingness | WARN above **2%** NULL in any cleaned column | today's highest is `designation` at 0.66% (feed-only asteroids, M3 I-01); 2% is three times that, so only a real change fires |
+| Freshness from the run time | WARN if the newest `retrieved_at` is more than **36 h** before `--run-time` | one daily interval + 12 h slack, the same limit as `monitor.py`; it used to report the newest approach date, which is in 2200 and could never be stale |
+| Volume | WARN if `load.py` added **0** rows, or **10×** the median of the last **14** scheduled runs | read from `rows_added=` in the run log. Manual runs, and the first runs with fewer than 3 scheduled runs before them, are reported as INFO, not judged |
+| Mapping completeness | WARN | an orbiting body with no row in `data/mappings/orbiting_body.csv` |
+| Coverage | INFO | see below |
+
+**No permanent WARNs.** In M3 two checks always returned WARN: *Missingness* (it reported counts with no
+threshold) and *Coverage and freshness* (it printed counts and the newest approach date). Both fired on
+every run, so nobody would read them. Missingness now has a threshold (above). Coverage (asteroids with no
+approach, past vs predicted approaches) is a fact about NASA's data (M3 I-02 to I-04), not a fault, so it is
+**deliberately downgraded to INFO**: still printed on every run, never a WARN. Freshness became the
+run-time check above.
+
+**I-14 done.** `orbit_clean` now carries `orbit_class_type` from `orbits` (M4 found it is the main
+confounder, F-10). `clean.py` adds the column to a database built by an older version with
+`ALTER TABLE … ADD COLUMN`, because `CREATE TABLE IF NOT EXISTS` would not.
+
 
 ### Schedule — *Elif*
 
@@ -96,8 +162,8 @@ by its full path and append all output to a file, because cron shows output nowh
 short `PATH` in the home folder.
 
 **Backfill.** `python src/run_pipeline.py --skip-ingest --run-time <T>` rebuilds from every raw file on
-disk. It does not yet recreate the tables as they were at `T`, because load, clean and validate do not read
-`--run-time` so far. A full run (with ingest) fetches the feed days missing from the last 30 days up to
+disk. Load and clean are full rebuilds, and every step reads `--run-time`, so the same raw files and the same `T`
+give identical tables (section 2). A full run (with ingest) fetches the feed days missing from the last 30 days up to
 `T`, in requests of at most 7 days (section 2).
 
 ### Exit codes
@@ -252,10 +318,71 @@ The pipeline was executed with an invalid NASA API key to test failure propagati
 
 This confirms that an authorization failure is correctly detected and propagated by the runner, preventing downstream steps from executing.
 
-_Burak's drills (step failure, old file reloaded) to be written._
+#### Burak — a step that fails, and an old file re-loaded (2026-11-29)
+
+Both drills are in `ops/drills/load_clean_drills.py`. Each copies the repository (code, `data/raw`, `data/mappings`)
+to a temporary folder and runs the real `src/run_pipeline.py --skip-ingest` there with fixed run times, so
+the real database and run log are never touched. The log rows below are from the drill copy's `pipeline_run`.
+
+**A step that fails.** A trigger injected into the database makes `clean.py` abort after writing 1,000
+approaches, in the middle of its transaction. Expected: the runner stops at `clean.py` with its code,
+`validate.py` does not run, the database is unchanged by that run.
+
+```text
+1. baseline run 2026-11-29T05:30Z: exit 0 | PIPELINE OK · 3 steps
+2. injected: trigger drill_fail on approach_clean (aborts after 1,000 rows)
+3. drill run 2026-11-30T05:30Z: runner exit 1 | PIPELINE FAILED at src/clean.py with exit code 1
+  run log (drill copy), run time 2026-11-30T05:30Z
+    src/load.py      exit 0   SUMMARY rows_added=0 rows_updated=0 asteroids=+0 orbits=+0 approaches=+0 ...
+    src/clean.py     exit 1   SUMMARY error='IntegrityError: drill: injected failure in clean.py' ok=0
+4. tables after the failed run vs before it: identical   (sha256 of all six tables equal)
+RESULT: as expected
+```
+
+**An old file re-loaded.** A newer copy of a browse page lands (same records, retrieved one day later,
+H of asteroid 2001620 revised from 15.27 to 15.77); then the original, older file is re-landed under a new
+name (a backfill re-reading old data) and loaded again.
+
+```text
+1. run 2026-11-29T05:30Z: asteroid 2001620 H=15.27 retrieved_at=2026-10-17T13:26:39.877797Z
+2. newer version landed as browse_20261018T120000Z_page0.json; run 2026-11-30T05:30Z: exit 0
+   asteroid 2001620: H=15.77 retrieved_at=2026-10-18T12:00:00.000000Z   <- the newer value
+   src/load.py exit 0  SUMMARY rows_added=0 rows_updated=717 ...   (the page's 20 asteroids, their orbits and approaches)
+3. old file re-landed as browse_20261017T123742Z_page0_relanded.json (retrieved_at 2026-10-17T12:37:42Z);
+   run 2026-12-01T05:30Z: exit 0
+   asteroid 2001620: H=15.77 retrieved_at=2026-10-18T12:00:00.000000Z
+   src/load.py exit 0  SUMMARY rows_added=0 rows_updated=0 ...
+RESULT: as expected (the newer value 15.77 stays; the old value 15.27 does not come back)
+```
+
+**Found by these drills on Windows (Burak's PC): the runner crashed on a character.** The drill script reads the
+runner's output through a pipe. On Windows a redirected stream uses the locale's encoding (cp1254), so a
+step printed `·` in cp1254, the runner read it as UTF-8 (`�`), and then crashed writing it to its own cp1254
+output: **exit 1, between running `clean.py` and logging it** — the step had no row in `pipeline_run`. The same
+would happen to any run whose output goes to a file on Windows (Task Scheduler with `>> logs\pipeline.log`).
+Fixed in `src/run_pipeline.py`: steps are started with `PYTHONIOENCODING=utf-8`, and the runner's own output
+replaces a character it cannot encode instead of raising. Reproduced and re-tested on Linux with
+`PYTHONIOENCODING=cp1254`: before the fix exit 1 with `UnicodeEncodeError`, after it `PIPELINE OK`.
 
 ## 5. What can still go wrong
 
+* **A step's output in an unexpected encoding.** The runner now forces UTF-8 for its steps and never crashes on its
+  own output (section 4, Burak's drills), but a step that writes binary or garbled text still ends up garbled in
+  `detail`; only the exit code is trusted.
+* **Full reload gets slower every day.** Every run re-reads all raw files, and ingest adds about 351 files a
+  day. Load takes about 3 s today; it reaches a minute in three to four weeks and its 600 s timeout in about
+  200 days. The runner would then exit 124 at `load.py` every day: loud, but nothing would load. See section 2.
+* **A change in how `load.py` transforms a value does not reach rows already loaded**, because the guarded upsert
+  only replaces a row when a *newer* file arrives. After such a change the database must be rebuilt from scratch
+  (delete `data/asteroids.db`, then `--skip-ingest`). Nothing reminds us to do it.
+* **The version rule trusts the file name.** A raw file renamed by hand, or a machine clock that was wrong when a
+  file was saved, gives that file a wrong `retrieved_at`, and the wrong version may win.
+* **A record NASA deletes is never deleted here.** Loading only inserts and updates. An asteroid or approach that
+  disappears from the source stays in our tables, and no check looks for it.
+* **Flags can change without new data being wrong.** The cleaned layer is rebuilt on the whole history, so a new
+  extreme value moves a group's median and MAD, and an old value can change from `ok` to `unusual_*` or back.
+* **Volume cannot judge the first runs.** With fewer than 3 earlier scheduled runs in the log, or for a manual run,
+  `validate.py` only reports the row count (INFO); a drop in the first days would not raise a WARN.
 * **The laptop is the server.** If it is asleep at 08:30, that day has no run, because cron does not
   catch up on runs it missed. Ingest's catch-up covers the data, and the monitor's Gaps
   check reports the missed runs, but only once the laptop is awake again, because the monitor runs on

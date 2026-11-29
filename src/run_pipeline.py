@@ -144,7 +144,9 @@ def as_text(data):
 def run_step(step, timeout, run_time_text):
     """Run one step as a separate process; returns (exit_code, detail)."""
     command = [sys.executable, step, "--run-time", run_time_text]
-    environment = dict(os.environ, PIPELINE_RUN_TIME=run_time_text, PYTHONUNBUFFERED="1")
+    # PYTHONIOENCODING: steps write UTF-8 to the pipe, whatever the machine's locale (Windows uses cp1254
+    # for a redirected stream), so the runner reads their output exactly as it was written.
+    environment = dict(os.environ, PIPELINE_RUN_TIME=run_time_text, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
     try:
         result = subprocess.run(command, cwd=PROJECT_ROOT, env=environment, capture_output=True,
                                 text=True, encoding="utf-8", errors="replace", timeout=timeout)
@@ -210,4 +212,9 @@ def main(argv=None):
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, signal.default_int_handler)  # a killed runner still removes its lock
+    # Output redirected to a file or a pipe (cron, Task Scheduler) uses the locale's encoding; a character it
+    # cannot encode must not crash the runner between running a step and logging it.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     sys.exit(main())
