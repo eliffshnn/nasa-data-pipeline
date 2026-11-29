@@ -238,11 +238,19 @@ _To be added on the day of the m5 tag._
 
 #### Rana — Wrong API key drill
 
-The ingestion step was tested with a missing NASA API key. It reported the authentication configuration error and exited with code 1. This confirmed that ingestion fails explicitly rather than silently continuing without credentials. Full failure propagation through the pipeline runner is to be verified separately.
+The ingestion step was first tested with a missing NASA API key. It reported the authentication configuration error and exited with code 1. A second test was performed through the pipeline runner using an invalid API key.
 
-| Drill | Expected | Result |
-|---|---|---|
-| Missing NASA API key | Ingestion reports the error and exits non-zero | Exit code 1; error reported; confirmed at the ingestion level |
+**Wrong API Key / Authorization Failure Drill (November 29, 2026)**
+
+The pipeline was executed with an invalid NASA API key to test failure propagation.
+
+- The ingestion step returned HTTP 403 (authorization failure).
+- `src/ingest.py` exited with code 1.
+- The runner detected the non-zero exit code and marked the pipeline as failed.
+- The pipeline stopped at the ingestion step. Load, clean, and validate were not executed.
+- No files were written during the test (`files_written=0`).
+
+This confirms that an authorization failure is correctly detected and propagated by the runner, preventing downstream steps from executing.
 
 _Burak's drills (step failure, old file reloaded) to be written._
 
