@@ -963,8 +963,8 @@ python src/monitor.py                                        # PASS / ALARM for 
 
 | | |
 |---|---|
-| Schedule | cron, once a day at 08:30 local time, from `ops/crontab.txt` (`crontab ops/crontab.txt`) |
-| Monitor | its own cron line at 09:30: last success, gaps, completeness, freshness |
+| Schedule | cron, once a day at 08:00 local time, from `ops/crontab.txt` (`crontab ops/crontab.txt`) |
+| Monitor | its own cron line at 09:00: last success, gaps, completeness, freshness |
 | Exit codes | 0 OK · step's own code on failure · 75 another run in progress · 124 step timed out |
 | Logs | `data/pipeline_log.db` (table `pipeline_run`), `logs/pipeline.log`, `logs/monitor.log` |
 

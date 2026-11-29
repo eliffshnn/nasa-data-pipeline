@@ -17,8 +17,8 @@ from outside that it keeps running and that the data stays complete and fresh.
 
 ```mermaid
 flowchart LR
-    cron["cron · daily 08:30<br/>ops/run_pipeline.sh"] --> runner
-    cron2["cron · daily 09:30<br/>ops/monitor.sh"] --> monitor
+    cron["cron · daily 08:00<br/>ops/run_pipeline.sh"] --> runner
+    cron2["cron · daily 09:00<br/>ops/monitor.sh"] --> monitor
 
     subgraph runner["src/run_pipeline.py --run-time T (lock: data/pipeline.lock)"]
         direction LR
@@ -137,11 +137,11 @@ confounder, F-10). `clean.py` adds the column to a database built by an older ve
 
 ### Schedule — *Elif*
 
-The pipeline runs **once a day at 08:30 local time** (Europe/Istanbul, 05:30Z), and the monitor runs
-60 minutes later at 09:30, because a normal run takes about 25 minutes (section 4). NeoWs data changes about once a day, so one run a day picks up every change.
+The pipeline runs **once a day at 08:00 local time** (Europe/Istanbul, 05:00Z), and the monitor runs
+60 minutes later at 09:00, because a normal run takes about 25 minutes (section 4). NeoWs data changes about once a day, so one run a day picks up every change.
 One run is about 350 requests, well under the 1,000 requests per hour that one API key allows. The run
-is at 08:30 rather than on the hour, to stay away from the top-of-the-hour load. The laptop has to be
-awake from 08:30 to 09:30. A day it is not awake at 08:30 is a missed run: the monitor reports it, and the next run catches up
+is at 08:00, a time the laptop can be kept on. The laptop has to be
+awake from 08:00 to 09:00. A day it is not awake at 08:00 is a missed run: the monitor reports it, and the next run catches up
 on the data (section 2).
 
 ## 3. Operations
@@ -243,7 +243,7 @@ run_id   | run_time          | step                  | exit_code | detail
 
 _After 7 days of scheduled runs, this section will be completed. The schedule was installed on 2026-11-28 (the first
 version pointed to an old path and never ran; it was fixed the same day). It was then changed from twice
-a day to once a day at 08:30, so the first scheduled run is 2026-11-29 08:30._
+a day to once a day at 08:30, so the first scheduled run is 2026-11-29 08:30. From 2026-11-30 the run is at 08:00._
 
 First scheduled run, `30771b05`, run time 2026-11-29T05:30Z: all four steps exit 0, 351 requests saved
 (250 browse, 1 feed, 100 lookup), 0 failed requests, 40 approaches in the feed.
@@ -383,7 +383,7 @@ replaces a character it cannot encode instead of raising. Reproduced and re-test
   extreme value moves a group's median and MAD, and an old value can change from `ok` to `unusual_*` or back.
 * **Volume cannot judge the first runs.** With fewer than 3 earlier scheduled runs in the log, or for a manual run,
   `validate.py` only reports the row count (INFO); a drop in the first days would not raise a WARN.
-* **The laptop is the server.** If it is asleep at 08:30, that day has no run, because cron does not
+* **The laptop is the server.** If it is asleep at 08:00, that day has no run, because cron does not
   catch up on runs it missed. Ingest's catch-up covers the data, and the monitor's Gaps
   check reports the missed runs, but only once the laptop is awake again, because the monitor runs on
   the same machine.

@@ -22,7 +22,7 @@ LOG_DB = PROJECT_ROOT / "data" / "pipeline_log.db"
 RAW_DIR = PROJECT_ROOT / "data" / "raw"
 
 # ---------------------------------------------------------------- thresholds (each with its reason)
-# The schedule runs once a day at 05:30Z (08:30 Istanbul), so the normal wait between two runs is 24 h.
+# The schedule runs once a day at 05:00Z (08:00 Istanbul), so the normal wait between two runs is 24 h.
 LAST_SUCCESS_MAX_HOURS = 48     # 2 x the daily interval: two missed runs in a row, or two days of failures
 MAX_GAP_HOURS = 36              # 24 h interval + 12 h slack (late start, slow ingest); one missed run (a 48 h gap) alarms
 GAP_WINDOW_DAYS = 7             # the evidence period the milestone asks for
