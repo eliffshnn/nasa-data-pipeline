@@ -259,6 +259,24 @@ First scheduled run, `30771b05`, run time 2026-11-29T05:30Z: all four steps exit
 although the pipeline was healthy. At 05:54Z, after the run, it was 4/4 PASS. A 20-minute offset is
 shorter than a normal run, so the monitor was moved to 09:30 the same day.
 
+**Second scheduled run, a real failure.** `286faa19`, run time 2026-11-30T05:00Z, the first live run of the
+self-healing ingest. Nothing was injected: the connection to NASA was reset during the lookups, the
+retries (2, 4 and 8 s) did not outlast it, and ingest exited 1. The runner stopped there, logged one row,
+and did not run load, clean or validate, so the database kept the previous day's data.
+
+```text
+run_id   | run_time          | step          | started  | finished | exit_code | detail
+286faa19 | 2026-11-30T05:00Z | src/ingest.py | 05:00:00 | 05:22:13 | 1         | SUMMARY files_written=255 records=143
+PIPELINE FAILED at src/ingest.py with exit code 1 · run 286faa19 · run time 2026-11-30T05:00Z
+```
+
+* The feed catch-up itself worked: 2026-11-01 to 11-22 were filled in and 11-28 to 11-30 fetched, in 5
+  requests of at most 7 days. These files are on disk and not in the database until the next load.
+* 293 files were written (250 browse, 5 feed, 38 lookup), but `SUMMARY` says 255: lookups are only counted
+  when all of them succeed.
+* The first automatic monitor run at the new time (06:00Z) printed 4/4 PASS. That is within its limits, but
+  no check reports a single failed run, and Completeness passed on feed files that were not loaded.
+
 ### Missed runs — *Elif*
 
 _After Rana's ingest change is merged: cron is turned off for two days, the monitor must raise an ALARM,
@@ -389,6 +407,11 @@ replaces a character it cannot encode instead of raising. Reproduced and re-test
   the same machine.
 * **The Gaps check cannot see a gap that is still open.** It compares runs that exist. Until the next run,
   a stopped pipeline is caught by Last success, Completeness and Freshness instead.
+* **One failed run raises no ALARM.** The monitor reacts after 36 to 48 h, and Gaps counts a failed run as a run.
+  On 2026-11-30 the run failed and the monitor printed 4/4 PASS.
+* **Completeness looks at the raw file names, not the database.** A day that was fetched but never loaded counts
+  as complete.
+* **One lookup that keeps failing stops the whole run**, even when the feed was already saved (2026-11-30).
 * **A gap older than 30 days is not filled.** Ingest looks back 30 days and only warns about older gaps
   (2026-10-18 to 2026-10-31 on 2026-11-30), so that WARN appears in every run.
 * **The monitor can only raise an alarm in a log file.** `logs/monitor.log` has to be read; nothing
