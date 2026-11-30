@@ -211,9 +211,9 @@ FROM pipeline_run p GROUP BY run_id ORDER BY MIN(started_at) DESC LIMIT 10;
 
 | Check | ALARM when | Threshold and reason |
 |---|---|---|
-| Last success | no run with all four steps at exit 0 within the limit | 48 h = 2 × the daily interval: two runs missed or failed in a row |
+| Last success | a scheduled run failed and no full run has succeeded since, or no run with all four steps at exit 0 within the limit | at once for a failure; 48 h = 2 × the daily interval: two runs missed or failed in a row |
 | Gaps | two consecutive scheduled runs in the last 7 days are more than the limit apart | 36 h = the 24 h interval + 12 h slack for a late start or a slow ingest, so one missed run (a 48 h gap) raises it |
-| Completeness | a day in the last 7 has no feed file covering it | 7 days, because one NeoWs feed request covers at most 7 days |
+| Completeness | a day in the last 7 has no feed file covering it that is loaded in the database (retrieved no later than the newest `retrieved_at`) | 7 days, because one NeoWs feed request covers at most 7 days |
 | Freshness | the newest `retrieved_at` in `asteroids`, `orbits` or `approaches` is older than the limit | 36 h = one interval + 12 h slack |
 
 The thresholds are constants at the top of `src/monitor.py`, each with its reason as a comment.
@@ -275,7 +275,19 @@ PIPELINE FAILED at src/ingest.py with exit code 1 · run 286faa19 · run time 20
 * 293 files were written (250 browse, 5 feed, 38 lookup), but `SUMMARY` says 255: lookups are only counted
   when all of them succeed.
 * The first automatic monitor run at the new time (06:00Z) printed 4/4 PASS. That is within its limits, but
-  no check reports a single failed run, and Completeness passed on feed files that were not loaded.
+  no check reported a single failed run, and Completeness passed on feed files that were not loaded. Both
+  were fixed in `monitor.py` the same day. On the same state (2026-11-30T08:31Z) the fixed monitor printed:
+
+```text
+[ALARM] Last success: scheduled run 286faa19 (2026-11-30T05:00Z) failed at src/ingest.py with exit code 1 and no full run has succeeded since; …
+[ALARM] Completeness: 1 of the last 7 days have no feed retrieval in the database: 2026-11-30 (landed, not loaded)
+MONITOR ALARM: 2 of 4 checks raised an ALARM
+```
+
+**Recovery.** A manual full run, `9ffb3f73` (run time 2026-11-30T08:31Z), finished with all four steps at exit 0:
+351 files, `rows_added=228` (106 asteroids, 122 approaches), and the feed files of the failed run loaded
+with it. The monitor was 4/4 PASS at 08:57Z. `validate.py` reported one WARN: `asteroid_clean.designation` is
+3.31% NULL, above the 2% limit, because the feed catch-up added asteroids that have no designation.
 
 ### Missed runs — *Elif*
 
@@ -407,10 +419,10 @@ replaces a character it cannot encode instead of raising. Reproduced and re-test
   the same machine.
 * **The Gaps check cannot see a gap that is still open.** It compares runs that exist. Until the next run,
   a stopped pipeline is caught by Last success, Completeness and Freshness instead.
-* **One failed run raises no ALARM.** The monitor reacts after 36 to 48 h, and Gaps counts a failed run as a run.
-  On 2026-11-30 the run failed and the monitor printed 4/4 PASS.
-* **Completeness looks at the raw file names, not the database.** A day that was fetched but never loaded counts
-  as complete.
+* **A run killed without a failing step raises no ALARM at once.** If the runner itself dies (power cut), the log has
+  no non-zero exit code, and only the 36 to 48 h limits catch it.
+* **Completeness infers loading from timestamps.** A file retrieved before the newest `retrieved_at` in the database
+  is taken as loaded; the rows themselves are not matched to the file.
 * **One lookup that keeps failing stops the whole run**, even when the feed was already saved (2026-11-30).
 * **A gap older than 30 days is not filled.** Ingest looks back 30 days and only warns about older gaps
   (2026-10-18 to 2026-10-31 on 2026-11-30), so that WARN appears in every run.
