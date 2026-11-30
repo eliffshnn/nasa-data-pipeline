@@ -5,7 +5,7 @@ import argparse
 import re
 from datetime import datetime, timezone, timedelta, date
 from pathlib import Path
-
+from db import run_time_from_args
 import requests
 from dotenv import load_dotenv
 
@@ -21,7 +21,7 @@ RAW_DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "raw"
 TARGET_ASTEROIDS = 5000
 LOOKUP_LIMIT = int(os.getenv("LOOKUP_LIMIT", "100"))
 
-MAX_RETRIES = 4
+MAX_RETRIES = 5
 TIMEOUT = 20
 OVERLAP_DAYS = 2
 MAX_CATCHUP_DAYS = 30
@@ -47,7 +47,7 @@ def save_raw_response(content, prefix, identifier):
 
 
 def fetch(url, params):
-    """Retry transient HTTP and connection errors."""
+    """Retry transient HTTP and connection errors without logging credentials."""
     for attempt in range(MAX_RETRIES):
         try:
             response = requests.get(url, params=params, timeout=TIMEOUT)
@@ -84,25 +84,24 @@ def fetch(url, params):
                 f"Request failed with HTTP {response.status_code}"
             )
 
-        except (
-            requests.exceptions.Timeout,
-            requests.exceptions.ConnectionError,
-        ) as error:
-
+        except (requests.exceptions.Timeout,
+                requests.exceptions.ConnectionError) as error:
             if attempt == MAX_RETRIES - 1:
                 raise RuntimeError(
-                    f"Request failed after retries: {error}"
-                ) from error
+                    f"Request failed after retries ({type(error).__name__})."
+                ) from None
 
             wait_seconds = min(2 ** (attempt + 1), 60)
             print(
-                f"[WARN] Connection/timeout; retrying in "
-                f"{wait_seconds} seconds."
+                f"[WARN] Connection/timeout ({type(error).__name__}); "
+                f"retrying in {wait_seconds:g} seconds."
             )
             time.sleep(wait_seconds)
 
         except requests.exceptions.RequestException as error:
-            raise RuntimeError(f"Unexpected request error: {error}") from error
+            raise RuntimeError(
+                f"Unexpected request error ({type(error).__name__})."
+            ) from None
 
     raise RuntimeError("Request failed unexpectedly.")
 
