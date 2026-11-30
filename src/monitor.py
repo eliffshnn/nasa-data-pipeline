@@ -17,16 +17,17 @@ from pathlib import Path
 from urllib.parse import quote
 
 from db import DB_PATH, PROJECT_ROOT, format_run_time, parse_run_time
+from load import retrieved_at_from_name  # the loader's own rule: file name -> retrieved_at
 
 LOG_DB = PROJECT_ROOT / "data" / "pipeline_log.db"
 RAW_DIR = PROJECT_ROOT / "data" / "raw"
 
 # ---------------------------------------------------------------- thresholds (each with its reason)
 # The schedule runs once a day at 05:00Z (08:00 Istanbul), so the normal wait between two runs is 24 h.
-LAST_SUCCESS_MAX_HOURS = 48     # 2 x the daily interval: two missed runs in a row, or two days of failures
+LAST_SUCCESS_MAX_HOURS = 48     # 2 x the daily interval: two missed runs in a row (a failed run alarms at once)
 MAX_GAP_HOURS = 36              # 24 h interval + 12 h slack (late start, slow ingest); one missed run (a 48 h gap) alarms
 GAP_WINDOW_DAYS = 7             # the evidence period the milestone asks for
-COMPLETENESS_DAYS = 7           # one NeoWs feed request covers at most 7 days; every day of the last week must be fetched
+COMPLETENESS_DAYS = 7           # one NeoWs feed request covers at most 7 days; every day of the last week must be fetched and loaded
 FRESHNESS_MAX_HOURS = 36        # same as MAX_GAP: the newest retrieved row may be one interval + 12 h old
 FULL_RUN_STEPS = 4              # ingest, load, clean, validate: a --skip-ingest rebuild is not a successful *fetch*
 
@@ -37,7 +38,25 @@ SELECT MAX(run_time) AS last_success,
        ROUND((julianday(:now) - julianday(MAX(run_time))) * 24, 1) AS hours_ago
 FROM (SELECT run_id, run_time FROM pipeline_run
       GROUP BY run_id
-      HAVING COUNT(*) = :full_run_steps AND MAX(exit_code) = 0)
+      HAVING COUNT(*) = :full_run_steps AND MAX(exit_code) = 0
+         AND julianday(MAX(finished_at)) < julianday(:now, '+1 minute'))
+"""
+
+# The newest failed scheduled run that no full successful run (scheduled or manual) has followed. A failure
+# must not wait for the 48 h limit. (:now has no seconds, so times up to the end of that minute count.)
+UNRECOVERED_FAILURE_SQL = """
+SELECT f.run_id, f.run_time, f.step, f.exit_code
+FROM pipeline_run f
+WHERE f.trigger = 'schedule' AND f.exit_code <> 0
+  AND julianday(f.finished_at) < julianday(:now, '+1 minute')
+  AND NOT EXISTS (
+      SELECT 1 FROM pipeline_run s
+      GROUP BY s.run_id
+      HAVING COUNT(*) = :full_run_steps AND MAX(s.exit_code) = 0
+         AND MIN(s.started_at) > f.started_at
+         AND julianday(MAX(s.finished_at)) < julianday(:now, '+1 minute'))
+ORDER BY f.started_at DESC
+LIMIT 1
 """
 
 GAPS_SQL = """
@@ -75,6 +94,12 @@ HAVING COUNT(f.d) = 0
 ORDER BY days.d
 """
 
+NEWEST_LOADED_SQL = """
+SELECT MAX(t) FROM (SELECT MAX(retrieved_at) AS t FROM asteroids
+                    UNION ALL SELECT MAX(retrieved_at) FROM orbits
+                    UNION ALL SELECT MAX(retrieved_at) FROM approaches)
+"""
+
 # One fixed statement per table; no table name is formatted into SQL.
 FRESHNESS_SQL = [
     ("asteroids", "SELECT MAX(retrieved_at), ROUND((julianday(:now) - julianday(MAX(retrieved_at))) * 24, 1) FROM asteroids"),
@@ -100,6 +125,11 @@ def check_last_success(log, now):
     if last is None:
         return report("ALARM", "Last success", "no run has ever completed all steps")
     detail = f"last full successful run {last} ({hours} h before {now}; limit {LAST_SUCCESS_MAX_HOURS} h)"
+    failed = log.execute(UNRECOVERED_FAILURE_SQL, {"now": now, "full_run_steps": FULL_RUN_STEPS}).fetchone()
+    if failed:
+        run_id, run_time, step, code = failed
+        return report("ALARM", "Last success", f"scheduled run {run_id} ({run_time}) failed at {step} with exit code "
+                                               f"{code} and no full run has succeeded since; {detail}")
     return report("ALARM" if hours > LAST_SUCCESS_MAX_HOURS else "PASS", "Last success", detail)
 
 
@@ -117,29 +147,39 @@ def check_gaps(log, now):
                                   f"none more than {MAX_GAP_HOURS} h apart")
 
 
-def feed_days(raw_dir):
-    """Every calendar day covered by a landed feed file (the file name holds the requested range)."""
-    days = set()
+def feed_days(raw_dir, newest_loaded):
+    """(loaded, landed): calendar days covered by a loaded feed file, and by any landed feed file.
+
+    The file name holds the requested range and the retrieval time. Every load reads every file on disk, so
+    a file retrieved after the newest retrieved_at in the database has landed but has not been loaded.
+    """
+    loaded, landed = set(), set()
     for path in Path(raw_dir).glob("feed_*.json"):
         match = FEED_NAME.match(path.name)
         if not match:
             continue
+        is_loaded = newest_loaded is not None and retrieved_at_from_name(path) <= newest_loaded
         start, end = (date.fromisoformat(x) for x in match.groups())
         while start <= end:
-            days.add(start.isoformat())
+            landed.add(start.isoformat())
+            if is_loaded:
+                loaded.add(start.isoformat())
             start += timedelta(days=1)
-    return days
+    return loaded, landed
 
 
-def check_completeness(now):
+def check_completeness(db, now):
+    newest_loaded = db.execute(NEWEST_LOADED_SQL).fetchone()[0]
+    loaded, landed = feed_days(RAW_DIR, newest_loaded)
     with sqlite3.connect(":memory:") as calendar:
         calendar.execute("CREATE TABLE feed_day (d TEXT NOT NULL)")
-        calendar.executemany("INSERT INTO feed_day (d) VALUES (?)", [(d,) for d in sorted(feed_days(RAW_DIR))])
+        calendar.executemany("INSERT INTO feed_day (d) VALUES (?)", [(d,) for d in sorted(loaded)])
         missing = [row[0] for row in calendar.execute(COMPLETENESS_SQL, {"now": now, "days": COMPLETENESS_DAYS})]
     if missing:
+        listed = ", ".join(f"{d} (landed, not loaded)" if d in landed else d for d in missing)
         return report("ALARM", "Completeness", f"{len(missing)} of the last {COMPLETENESS_DAYS} days have no feed "
-                                               f"retrieval: {', '.join(missing)}")
-    return report("PASS", "Completeness", f"each of the last {COMPLETENESS_DAYS} days is covered by a feed retrieval")
+                                               f"retrieval in the database: {listed}")
+    return report("PASS", "Completeness", f"each of the last {COMPLETENESS_DAYS} days is covered by a loaded feed retrieval")
 
 
 def check_freshness(db, now):
@@ -172,14 +212,14 @@ def main(argv=None):
             results.append(check_gaps(log, now))
         log.close()
 
-    results.append(check_completeness(now))
-
     try:
         db = connect_ro(DB_PATH)
     except FileNotFoundError:
+        results.append(report("ALARM", "Completeness", "no database"))
         results.append(report("ALARM", "Freshness", f"database {DB_PATH.relative_to(PROJECT_ROOT)} not found"))
     else:
         with db:
+            results.append(check_completeness(db, now))
             results.append(check_freshness(db, now))
         db.close()
 
