@@ -291,8 +291,27 @@ with it. The monitor was 4/4 PASS at 08:57Z. `validate.py` reported one WARN: `a
 
 ### Missed runs — *Elif*
 
-_After Rana's ingest change is merged: cron is turned off for two days, the monitor must raise an ALARM,
-and the next run must fill in the missing days. Completeness query before and after._
+The pipeline's cron line is off on 2026-12-01 and 2026-12-02 and comes back on 2026-12-03 at 08:00; the
+monitor's line stays on. The installed crontab was changed for the drill, not `ops/crontab.txt`.
+
+**Before**, 2026-11-30T08:58Z, after the last full run (`9ffb3f73`): 4/4 PASS, every one of the last 7 days
+covered by a loaded feed retrieval.
+
+**Day 1**, 2026-12-01, the monitor's own 09:00 run (no row in `pipeline_run` since 2026-11-30T08:56:58Z):
+
+```text
+MONITOR at 2026-12-01T06:00Z
+[PASS] Last success: last full successful run 2026-11-30T08:31Z (21.5 h before 2026-12-01T06:00Z; limit 48 h)
+[PASS] Gaps: 2 scheduled runs in the last 7 days, none more than 36 h apart
+[ALARM] Completeness: 1 of the last 7 days have no feed retrieval in the database: 2026-12-01
+[PASS] Freshness: newest retrieved_at per table, limit 36 h before 2026-12-01T06:00Z: asteroids 2026-11-30T08:56:49.746259Z (21.1 h); …
+MONITOR ALARM: 1 of 4 checks raised an ALARM
+```
+
+The missed run was reported one hour after it was due, by the monitor alone. Completeness raises it first; the
+other checks are still inside their limits.
+
+_Day 2 and the recovery on 2026-12-03 to be added._
 
 ### Monitor: each check made to ALARM on purpose — *Elif*
 
