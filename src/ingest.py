@@ -9,8 +9,6 @@ from db import run_time_from_args
 import requests
 from dotenv import load_dotenv
 
-from db import run_time_from_args
-
 load_dotenv()
 
 API_KEY = os.getenv("NASA_API_KEY")
@@ -486,6 +484,7 @@ def main():
     files_written = 0
     records_total = 0
     asteroid_ids = set()
+    files_before = set(RAW_DATA_DIR.glob("*.json"))
 
     print("NASA Data Ingestion started.")
     print(f"Pipeline run time: {run_time.isoformat()}")
@@ -509,6 +508,10 @@ def main():
         files_written += lookup_files
 
     except Exception as error:
+        files_written = len(
+            set(RAW_DATA_DIR.glob("*.json")) - files_before
+        )
+
         print(f"[ERROR] Ingestion failed: {error}", file=sys.stderr)
         print(
             f"SUMMARY files_written={files_written} records={records_total}",
