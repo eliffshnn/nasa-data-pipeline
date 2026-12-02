@@ -311,7 +311,34 @@ MONITOR ALARM: 1 of 4 checks raised an ALARM
 The missed run was reported one hour after it was due, by the monitor alone. Completeness raises it first; the
 other checks are still inside their limits.
 
-_Day 2 and the recovery on 2026-12-03 to be added._
+**Day 2**, 2026-12-02, the monitor's own 09:00 run (still no row in `pipeline_run` since 2026-11-30T08:56:58Z):
+
+```text
+MONITOR at 2026-12-02T06:00Z
+[PASS] Last success: last full successful run 2026-11-30T08:31Z (45.5 h before 2026-12-02T06:00Z; limit 48 h)
+[PASS] Gaps: 2 scheduled runs in the last 7 days, none more than 36 h apart
+[ALARM] Completeness: 2 of the last 7 days have no feed retrieval in the database: 2026-12-01, 2026-12-02
+[ALARM] Freshness: newest retrieved_at per table, limit 36 h before 2026-12-02T06:00Z: asteroids 2026-11-30T08:56:49.746259Z (45.1 h); …
+MONITOR ALARM: 2 of 4 checks raised an ALARM
+```
+
+The same day, the monitor run by hand at 11:36 local, just after the 48 h limit:
+
+```text
+MONITOR at 2026-12-02T08:36Z
+[ALARM] Last success: last full successful run 2026-11-30T08:31Z (48.1 h before 2026-12-02T08:36Z; limit 48 h)
+[PASS] Gaps: 2 scheduled runs in the last 7 days, none more than 36 h apart
+[ALARM] Completeness: 2 of the last 7 days have no feed retrieval in the database: 2026-12-01, 2026-12-02
+[ALARM] Freshness: newest retrieved_at per table, limit 36 h before 2026-12-02T08:36Z: asteroids 2026-11-30T08:56:49.746259Z (47.7 h); …
+MONITOR ALARM: 3 of 4 checks raised an ALARM
+exit 1
+```
+
+The checks fire in order of their limits: Completeness after one missed day, Freshness after 36 h, Last
+success after 48 h. Gaps stays PASS because it measures gaps between runs that happened; an open gap with no
+later run is not seen until the next run lands (see Risks).
+
+_The recovery on 2026-12-03 to be added._
 
 ### Monitor: each check made to ALARM on purpose — *Elif*
 
