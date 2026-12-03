@@ -291,8 +291,8 @@ with it. The monitor was 4/4 PASS at 08:57Z. `validate.py` reported one WARN: `a
 
 ### Missed runs — *Elif*
 
-The pipeline's cron line is off on 2026-12-01 and 2026-12-02 and comes back on 2026-12-03 at 08:00; the
-monitor's line stays on. The installed crontab was changed for the drill, not `ops/crontab.txt`.
+The pipeline's cron line was off on 2026-12-01 and 2026-12-02 and came back on 2026-12-03 at 08:00; the
+monitor's line stayed on. The installed crontab was changed for the drill, not `ops/crontab.txt`.
 
 **Before**, 2026-11-30T08:58Z, after the last full run (`9ffb3f73`): 4/4 PASS, every one of the last 7 days
 covered by a loaded feed retrieval.
@@ -338,7 +338,47 @@ The checks fire in order of their limits: Completeness after one missed day, Fre
 success after 48 h. Gaps stays PASS because it measures gaps between runs that happened; an open gap with no
 later run is not seen until the next run lands (see Risks).
 
-_The recovery on 2026-12-03 to be added._
+**Day 3, before the run**, 2026-12-03 at 07:53 local, monitor run by hand:
+
+```text
+MONITOR at 2026-12-03T04:53Z
+[ALARM] Last success: last full successful run 2026-11-30T08:31Z (68.4 h before 2026-12-03T04:53Z; limit 48 h)
+[PASS] Gaps: 2 scheduled runs in the last 7 days, none more than 36 h apart
+[ALARM] Completeness: 3 of the last 7 days have no feed retrieval in the database: 2026-12-01, 2026-12-02, 2026-12-03
+[ALARM] Freshness: newest retrieved_at per table, limit 36 h before 2026-12-03T04:53Z: asteroids 2026-11-30T08:56:49.746259Z (67.9 h); …
+MONITOR ALARM: 3 of 4 checks raised an ALARM
+```
+
+**Recovery**, 2026-12-03, the cron line came back on its own at 08:00 and ran `fcfa5fbd` (trigger `schedule`).
+Nothing was run by hand. Ingest saw that the newest feed coverage ended on 2026-11-30 and fetched the missed
+days in one request, with the 2-day overlap: `feed_20261203T050003851325Z_2026-11-29_to_2026-12-03.json`.
+
+| Step | Started | Finished | Exit | SUMMARY |
+|---|---|---|---|---|
+| ingest | 05:00:01Z | 05:16:35Z | 0 | files_written=351 records=30 |
+| load | 05:16:35Z | 05:16:58Z | 0 | rows_added=314 (asteroids +11, approaches +303), quarantined=+0 |
+| clean | 05:16:58Z | 05:17:04Z | 0 | asteroid_clean=5182 orbit_clean=5000 approach_clean=152145 |
+| validate | 05:17:04Z | 05:17:04Z | 0 | pass=5 warn=1 stop=0 status=PASS_WITH_WARNINGS |
+
+The WARN is the known `designation` missingness (3.31%). Validate's Volume check reported `rows_added=314;
+only 0 earlier scheduled runs, not judged`: the one earlier successful scheduled run (`30771b05`) predates
+load's `rows_added=` SUMMARY, so there is no history to compare with yet.
+
+**After**, the monitor's own 09:00 run:
+
+```text
+MONITOR at 2026-12-03T06:00Z
+[PASS] Last success: last full successful run 2026-12-03T05:00Z (1.0 h before 2026-12-03T06:00Z; limit 48 h)
+[ALARM] Gaps: 1 gap(s) over 36 h between scheduled runs in the last 7 days: 2026-11-30T05:00Z -> 2026-12-03T05:00Z (72.0 h)
+[PASS] Completeness: each of the last 7 days is covered by a loaded feed retrieval
+[PASS] Freshness: newest retrieved_at per table, limit 36 h before 2026-12-03T06:00Z: asteroids 2026-12-03T05:16:34.524224Z (0.7 h); …
+MONITOR ALARM: 1 of 4 checks raised an ALARM
+```
+
+Completeness before and after: 1, 2 and 3 December were missing before the run; all 7 days are covered after
+it. The missed data came back with no manual step. Gaps now raises the 72 h hole, which became visible once a
+run closed it; it stays in the 7-day window and clears after 2026-12-07T05:00Z. The normal crontab
+(`ops/crontab.txt`) was installed again right after this check.
 
 ### Monitor: each check made to ALARM on purpose — *Elif*
 
