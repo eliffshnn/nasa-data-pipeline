@@ -451,6 +451,39 @@ The pipeline was executed with an invalid NASA API key to test failure propagati
 
 This confirms that an authorization failure is correctly detected and propagated by the runner, preventing downstream steps from executing.
 
+#### Rana — Ingestion robustness fixes (December 2, 2026)
+
+**Credential redaction and retry behavior**
+
+The ingestion request handling was updated to prevent API credentials from appearing in connection and request error logs.
+
+- Connection errors are logged using the exception type instead of the raw exception message.
+- The maximum number of attempts was increased from 4 to 5.
+- Exponential backoff delays were 2, 4, 8 and 16 seconds, resulting in 30 seconds of total waiting time.
+- A simulated connection failure was used to verify the retry behavior.
+- The test confirmed that the API key test value was not exposed in the output.
+- After all retry attempts were exhausted, ingestion raised an explicit error instead of silently continuing.
+
+**Partial Lookup failure and SUMMARY count**
+
+The ingestion summary was updated to count JSON files created during the current run, including files saved before a later step fails.
+
+A simulated Lookup failure was tested after three Lookup files had been saved:
+
+The following output was obtained from a controlled test using mocked ingestion functions:
+
+```text
+Feed files: 1
+Browse files: 1
+Lookup files before failure: 3
+
+[ERROR] Ingestion failed: Simulated Lookup failure
+SUMMARY files_written=5 records=10
+TEST EXIT CODE: 1
+```
+
+**Result:** The summary correctly counted all five files created during the run, and the pipeline exited with a non-zero status after the simulated failure.
+
 #### Burak — a step that fails, and an old file re-loaded (2026-11-29)
 
 Both drills are in `ops/drills/load_clean_drills.py`. Each copies the repository (code, `data/raw`, `data/mappings`)
