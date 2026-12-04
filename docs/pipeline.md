@@ -289,6 +289,23 @@ MONITOR ALARM: 2 of 4 checks raised an ALARM
 with it. The monitor was 4/4 PASS at 08:57Z. `validate.py` reported one WARN: `asteroid_clean.designation` is
 3.31% NULL, above the 2% limit, because the feed catch-up added asteroids that have no designation.
 
+**Scheduled runs so far**, from `pipeline_run` (trigger `schedule`) and `logs/monitor.log`. Kept up to date
+each day until the m5 tag.
+
+| Day | Run | Steps | Result | ingest | load `rows_added` | Monitor after the run |
+|---|---|---:|---|---:|---:|---|
+| 2026-11-29 | `30771b05` | 4 | OK | 24 min 8 s | — (before the SUMMARY line) | 06:39Z: 0/4 ALARM |
+| 2026-11-30 | `286faa19` | 1 | FAILED at ingest, exit 1 | 22 min 13 s | — | 06:00Z: 0/4 ALARM (old monitor; see above) |
+| 2026-12-01 | none | — | drill: cron line off | — | — | 06:00Z: 1/4 ALARM (Completeness) |
+| 2026-12-02 | none | — | drill: cron line off | — | — | 06:00Z: 2/4 ALARM (Completeness, Freshness) |
+| 2026-12-03 | `fcfa5fbd` | 4 | OK, catch-up of 12-01 to 12-03 | 16 min 34 s | 314 | 06:00Z: 1/4 ALARM (Gaps, 72 h) |
+| 2026-12-04 | `9d867f24` | 4 | OK | 16 min 49 s | 52 | 06:00Z: 1/4 ALARM (Gaps, 72 h) |
+
+On 2026-12-04 the feed request was 12-02 to 12-04: the newest coverage ended on 12-03, minus the 2-day
+overlap. Validate's Volume check said `only 1 earlier scheduled runs, not judged`; it judges from 3. Its WARN
+is still `asteroid_clean.designation`, now 3.72% (3.31% on 11-30): every run adds a few feed-only asteroids,
+which have no designation, so this ratio keeps rising.
+
 ### Missed runs — *Elif*
 
 The pipeline's cron line was off on 2026-12-01 and 2026-12-02 and came back on 2026-12-03 at 08:00; the
