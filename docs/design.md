@@ -4,71 +4,46 @@
 
 | Section | Owner |
 |---|---|
-| 1. The questions · 2. The design | Burak Avşar |
-| 3. History · 4. Physical design (`src/measure.py`) | Kişi 2 |
+| 1. Questions · 2. Design | Burak Avşar |
+| 3. History · 4. Physical design | Rana Yalçın |
 | 5. Validation | Kişi 3 |
-| 6. What this design doesn't handle | everyone |
+| 6. Limitations | Everyone |
 
-Build and check from a fresh clone with landed raw data:
+Rebuild and measure from the repository root:
 
 ```bash
-python src/run_pipeline.py --skip-ingest   # load -> clean -> build_serving -> validate
-python src/measure.py                      # sizes, plans and times quoted in section 4
+python src/run_pipeline.py --skip-ingest
+python src/measure.py
+python src/compare_snapshots.py
 ```
 
-Numbers in sections 1–2 are from a fresh `--skip-ingest` build of the 360 raw files retrieved on 2026-10-17
-(run time 2026-12-09T05:00Z).
+**Version note.** The analytical answers in Sections 1–2 are the original 2026-10-17 baseline. Current physical measurements in Section 4 are from the 2026-12-12 build. These are different data snapshots and are labelled separately below.
 
 ---
 
 ## 1. The questions
 
-Every question comes from the M4 report ([`eda_report.md`](eda_report.md)); Q5 is the table M7 will train on.
+The five questions come from the M4 report; Q5 defines the data M7 will use for training.
 
-| # | Question (one sentence) | Asked how often, by whom | Rules the core query repeats |
-|---|---|---|---|
-| Q1 | How much closer to Earth do potentially hazardous asteroids typically come than the others? | Every report and every model check: it is the project's key number (M4 F-01) | **filter** identity `ok`, label present, miss distance `ok` + `unusual_*` · **clock** UTC, past + predicted · **coverage** ≥ 3 Earth approaches as a sensitivity check · **calendar** none (orbital events) · **history** latest NASA version (type 1, section 3) |
-| Q2 | Is that gap the same within each orbit class (Apollo, Amor, Aten, Atira)? | Every comparison of the label groups (M4 F-10, F-11: orbit class is the main confounder) | Q1's rules · **+** orbit class, which needs a join back to `orbits`/`orbit_clean` |
-| Q3 | Do asteroids on smaller orbits have more listed Earth approaches? | When reading any approach-based number (M4 F-09: orbit size drives coverage) | Q1's rules · **+** collapsing approaches to one row per asteroid first, so an asteroid with 473 approaches counts once |
-| Q4 | How are listed Earth approaches spread over NASA's 1900–2200 window, and how much of it is prediction? | When a result is restricted in time (M4 F-08: past / predicted, incomplete edge decades) | **filter** as Q1 · **clock** UTC year from the epoch, past / predicted from the run time · **coverage** the 1890s and 2200s are incomplete decades |
-| Q5 | Which asteroids, with which features, can M7 learn the label from? | Once per M7 training run, as a pipeline step | Q1–Q3's rules · **+** coverage rule, orbit present, and H, MOID and diameter kept out of the features (leakage, M4) |
-
-**What the table decides.** All five questions repeat the same identity, quality and timing rules, and four of them
-first collapse ~106,000 Earth approaches to **one row per asteroid**. That collapse, with its rules, belongs in one
-serving table built once. Q4 is the only question at another grain (time), so it gets its own small table. No
-question groups by day, month, weekday or season, and orbital events have no human calendar (M4 section 5), so
-there is no date dimension.
-
-### The core queries (before M6)
-
-- **Q1:** [`sql/queries/core_q1_gap.sql`](../sql/queries/core_q1_gap.sql), the M4 query
-  [`closest_earth_clean.sql`](../sql/queries/closest_earth_clean.sql) with the median added. Every rule is a
-  `WHERE` line in the query.
-- **Q2, Q3, Q5:** [`sql/queries/asteroid_orbit_profile.sql`](../sql/queries/asteroid_orbit_profile.sql) (M4 §6–7):
-  the same rules, a CTE that collapses `approach_clean` per asteroid, and a join back to the M2 `orbits` table for
-  the orbit class.
-- **Q4:** computed in the M4 notebook (§5) from `approach_clean` joined to `approaches` for the date.
-
-### The serving queries (M6)
-
-| # | Query | Answer on the 2026-10-17 data |
+| # | Question | Core rules |
 |---|---|---|
-| Q1 | [`serving_q1_gap.sql`](../sql/queries/serving_q1_gap.sql) | median closest approach 13.07 LD hazardous (n = 1,027) vs 40.22 LD not (n = 3,127) |
-| Q2 | [`serving_q2_gap_by_class.sql`](../sql/queries/serving_q2_gap_by_class.sql) | Apollo 12.99 vs 27.61 LD · Aten 9.79 vs 22.10 · Amor 19.19 vs 61.57 · Atira 12.75 vs 53.55 (2 vs 4 asteroids) |
-| Q3 | [`serving_q3_orbit_size.sql`](../sql/queries/serving_q3_orbit_size.sql) | mean listed approaches per asteroid fall from 76.4 (smallest tenth of orbits, *a* < 1.01 AU) to 7.8 (largest, *a* > 2.52 AU) |
-| Q4 | [`serving_q4_decades.sql`](../sql/queries/serving_q4_decades.sql) | ~3,300–3,600 past approaches per full decade, 5,885 in the 2000s; the 1890s (1 row) and 2200s are marked incomplete |
-| Q5 | [`serving_q5_training.sql`](../sql/queries/serving_q5_training.sql) | 3,472 asteroids with label, orbit and ≥ 3 Earth approaches |
+| Q1 | How much closer to Earth do potentially hazardous asteroids typically come than the others? | Resolved identity; label present; miss-distance flags `ok` + `unusual_*`; UTC; past + predicted. |
+| Q2 | Is the gap the same within Apollo, Amor, Aten and Atira orbit classes? | Q1 rules plus orbit class. |
+| Q3 | Do asteroids on smaller orbits have more listed Earth approaches? | Q1 rules; collapse approaches to one row per asteroid before counting. |
+| Q4 | How are Earth approaches distributed across NASA's 1900–2200 window, and how much is predicted? | Resolved and labelled asteroids; UTC event year; past/predicted; incomplete edge decades. |
+| Q5 | Which asteroids and features can M7 use to learn the hazard label? | Q1–Q3 rules; known orbit; at least 3 Earth approaches; exclude H, MOID and diameter from model features (label leakage). |
 
-**The rules really moved into the build.** Q1 from the core tables and Q1 from the serving table, on the same
-database, give the same answer row for row:
+Q1–Q3 and Q5 analyse asteroids, not individual approaches. Their repeated identity, quality and timing rules are therefore applied once in `serving_asteroid`. Q4 has a different time-based grain and uses `serving_earth_decade`. No question needs weekdays, holidays or seasons, so a date dimension is not required.
 
-```text
-core_q1_gap.sql     (0, 3127, 40.22)  (1, 1027, 13.07)
-serving_q1_gap.sql  (0, 3127, 40.22)  (1, 1027, 13.07)
-```
+| # | Core query | Serving query | Result on 2026-10-17 baseline |
+|---|---|---|---|
+| Q1 | `core_q1_gap.sql` | `serving_q1_gap.sql` | Median closest approach: 13.07 LD hazardous (n=1,027), 40.22 LD non-hazardous (n=3,127). |
+| Q2 | `asteroid_orbit_profile.sql` | `serving_q2_gap_by_class.sql` | Hazardous vs non-hazardous medians (LD): Apollo 12.99/27.61; Aten 9.79/22.10; Amor 19.19/61.57; Atira 12.75/53.55 (2/4 asteroids). |
+| Q3 | `asteroid_orbit_profile.sql` | `serving_q3_orbit_size.sql` | Mean approaches per asteroid decrease from 76.4 in the smallest orbit-size tenth to 7.8 in the largest. |
+| Q4 | M4 notebook, §5 | `serving_q4_decades.sql` | About 3,300–3,600 past approaches per complete decade; 5,885 in the 2000s. The 1890s and 2200s are incomplete. |
+| Q5 | `asteroid_orbit_profile.sql` | `serving_q5_training.sql` | 3,472 eligible asteroids on the 2026-10-17 baseline. |
 
-The core query needs a join, a `GROUP BY` over 106,099 approaches and four filter lines; the serving query reads
-5,030 rows and has no rule left in it. The same numbers are in M4 (eda_report.md sections 2 and 7).
+The core and serving Q1 queries return the same two rows on the same baseline: `(0, 3127, 40.22)` and `(1, 1027, 13.07)`. The serving query reads the pre-aggregated asteroid table rather than repeating the core join and approach-level aggregation.
 
 ---
 
@@ -76,154 +51,455 @@ The core query needs a join, a `GROUP BY` over 106,099 approaches and four filte
 
 ```mermaid
 erDiagram
-    asteroid_clean ||--|| serving_asteroid : "one row per resolved asteroid"
-    orbit_clean    ||--o| serving_asteroid : "orbit columns (NULL for feed-only asteroids)"
-    approach_clean ||--o{ serving_asteroid : "Earth approaches collapsed per asteroid"
-    approach_clean ||--o{ serving_earth_decade : "Earth approaches grouped by decade, label, timing"
-
-    serving_asteroid {
-        INTEGER asteroid_key PK
-        INTEGER hazardous
-        TEXT orbit_class
-        REAL semi_major_axis_au
-        INTEGER n_earth
-        REAL closest_earth_km
-        REAL sum_earth_velocity_km_s
-        INTEGER n_earth_velocity
-        INTEGER is_covered
-        REAL listing_limit_au
-    }
-    serving_earth_decade {
-        INTEGER decade PK
-        INTEGER hazardous PK
-        TEXT timing PK
-        INTEGER n_approaches
-        REAL sum_miss_km
-        REAL min_miss_km
-        INTEGER is_complete_decade
-    }
+    asteroid_clean ||--|| serving_asteroid : resolved_asteroid
+    orbit_clean ||--o| serving_asteroid : orbit_attributes
+    approach_clean ||--o{ serving_asteroid : approaches_collapsed
+    approach_clean ||--o{ serving_earth_decade : decade_label_timing
 ```
 
-Both tables are built from the cleaned core tables by [`src/build_serving.py`](../src/build_serving.py); their full
-definition, with the grain as a comment in each `CREATE TABLE`, is in
-[`sql/serving_schema.sql`](../sql/serving_schema.sql).
+| Serving table | Grain | Source | Rows: baseline → 2026-12-12 |
+|---|---|---|---:|
+| `serving_asteroid` | One row per resolved asteroid (`identity_flag = 'ok'`). | `asteroid_clean`, `orbit_clean`, `approach_clean`, plus name/ID from `asteroids`. | 5,030 → 5,209 |
+| `serving_earth_decade` | One row per UTC decade, hazard label and timing (`past`/`predicted`). | `approach_clean` joined to `asteroid_clean`. | 65 → 65 |
 
-| Table | Grain (one sentence) | Rows | Built from | Rebuilt |
-|---|---|---:|---|---|
-| `serving_asteroid` | One row per resolved asteroid (an `asteroid_clean` row with `identity_flag = 'ok'`). | 5,030 | `asteroid_clean`, `orbit_clean`, `approach_clean`; name and id from `asteroids` | every run, drop and recreate in one transaction |
-| `serving_earth_decade` | One row per decade of the approach date (UTC), hazard label and timing (past or predicted), counting the Earth approaches of resolved, labelled asteroids. | 65 | `approach_clean`, `asteroid_clean` | every run, same transaction |
+### Measures and additivity
 
-### Every number, classified
-
-| Column | Table | Additive / semi-additive / non-additive | Stored with / how to re-aggregate |
-|---|---|---|---|
-| `n_earth`, `n_earth_past`, `n_earth_predicted`, `n_earth_unusual`, `n_earth_velocity` | `serving_asteroid` | additive | `SUM` over any set of asteroids |
-| `sum_earth_velocity_km_s` | `serving_asteroid` | additive | mean velocity = `SUM(sum_earth_velocity_km_s) / SUM(n_earth_velocity)`, never a mean of means |
-| `closest_earth_km`, `closest_earth_ok_km`, `closest_earth_past_km` | `serving_asteroid` | non-additive (a minimum) | re-aggregate with `MIN`; a median over asteroids is computed at query time (Q1, Q2) |
-| `farthest_earth_km` | `serving_asteroid` | non-additive (a maximum) | `MAX` |
-| `eccentricity`, `inclination_deg`, `semi_major_axis_au`, `perihelion_au`, `absolute_magnitude_h`, `moid_au` | `serving_asteroid` | non-additive (attributes of one asteroid) | never summed; medians or bins over asteroids |
-| `is_covered`, `has_orbit`, `hazardous` | `serving_asteroid` | additive as counts (0/1) | `SUM` gives the number of asteroids |
-| `n_approaches`, `n_unusual`, `n_velocity` | `serving_earth_decade` | additive | `SUM` over decades, labels or timings |
-| `sum_miss_km`, `sum_velocity_km_s` | `serving_earth_decade` | additive | mean = `SUM(sum_…) / SUM(n_…)` (Q4) |
-| `min_miss_km` | `serving_earth_decade` | non-additive (a minimum) | `MIN` |
-
-There are no distinct counts across rows: the number of asteroids in a decade would be non-additive (one asteroid
-passes in many decades), so it is not stored; it is answered from `serving_asteroid`.
-
-### Rules applied in the build
-
-| Rule | How `build_serving.py` applies it, once |
+| Table / columns | Classification and aggregation |
 |---|---|
-| Identity | only `asteroid_clean` rows with `identity_flag = 'ok'`: the 3 duplicate NASA ids (M3 I-08) and their 3 Earth approaches are counted once, under the numbered id |
-| Quality filter | Earth approaches with a non-NULL cleaned miss distance, i.e. flags `ok` + `unusual_*` (M4 `KEY_FILTER`); invalid and missing values are already NULL in `approach_clean`. The strict filter is kept alongside, as `closest_earth_ok_km` |
-| Clock | UTC throughout. Past / predicted comes from `approach_clean.timing_flag`, which `clean.py` computes from the pipeline's `--run-time`; the build makes no time decision of its own. The decade is the UTC year of the epoch, `// 10 * 10` |
-| Coverage | as **columns**, never as a `WHERE`: `is_covered` (≥ 3 Earth approaches, the M4 rule), `listing_limit_au` (0.2 or 0.5 AU, M3 I-13 / M4 F-05), `approach_coverage`, `has_orbit`, and `is_complete_decade` (the 1890s and 2200s) |
-| Calendar | none: close approaches are orbital events, and no question groups by a human calendar (M4 §5) |
-| Label | the cleaned label with its M3 flag next to it (`hazardous_flag` in `serving_asteroid`: 15 `label_rule_mismatch`, 30 `unchecked_no_orbit`, 4,985 `ok`; the 30 are the feed-only asteroids without an orbit row, M4 I-15); H and MOID are kept, marked as label inputs, so M7 can leave them out |
-| Orbit class | carried from `orbit_clean.orbit_class_type` (M3 I-14, done in M5); no more join back to the M2 `orbits` table |
+| `serving_asteroid`: `n_earth`, `n_earth_past`, `n_earth_predicted`, `n_earth_unusual`, `n_earth_velocity`, `sum_earth_velocity_km_s` | Additive. Mean velocity is `SUM(sum_earth_velocity_km_s) / SUM(n_earth_velocity)`. |
+| `serving_asteroid`: `closest_earth_km`, `closest_earth_ok_km`, `closest_earth_past_km` | Non-additive minima; re-aggregate with `MIN`. |
+| `serving_asteroid`: `farthest_earth_km` | Non-additive maximum; re-aggregate with `MAX`. |
+| `serving_asteroid`: orbital values, H, MOID and binary flags | Non-additive attributes/indicators; never sum continuous attributes. Binary indicators may be summed only when counting entities. |
+| `serving_earth_decade`: `n_approaches`, `n_unusual`, `n_velocity`, `sum_miss_km`, `sum_velocity_km_s` | Additive. Recompute means from the relevant sum and count, not from averages of averages. |
+| `serving_earth_decade`: `min_miss_km` | Non-additive minimum; re-aggregate with `MIN`. |
 
-**Constants** (top of `build_serving.py`):
+### Rules and build
 
-- `MIN_EARTH_APPROACHES = 3`: the M4 coverage rule (eda_report.md §4). A minimum over one or two listed passes says
-  more about which passes NASA listed than about the orbit. With it, 3,472 of the 4,154 asteroids with an Earth
-  approach count as covered. Raising it to 5 or lowering it to 1 changes only `is_covered`, never another column.
-- `LISTING_CUTOFF_AU = 0.2005`: a farthest listed pass at or below 0.2 AU (+0.25% for rounding, as in M4) puts the
-  asteroid on NASA's 0.2 AU list. It gives 2,072 asteroids at 0.2 AU and 2,082 at 0.5 AU, as M4 found.
-- `FIRST_FULL_DECADE = 1900`, `LAST_FULL_DECADE = 2190`: NASA's window is 1900-01-01 to 2200-12-31, so the 1890s hold
-  one boundary row (1899-12-31) and the 2200s one year (M4 §5).
+| Rule | Applied once in `build_serving.py` |
+|---|---|
+| Identity | Include only `asteroid_clean.identity_flag = 'ok'`; the three reviewed duplicate IDs resolve to their numbered IDs. |
+| Quality | Include Earth approaches with non-NULL cleaned miss distance (`ok` + `unusual_*`); retain the strict `ok` minimum separately. |
+| Clock | UTC. `past`/`predicted` comes from `clean.py`'s `timing_flag` using the runner's `--run-time`. |
+| Coverage | Store `is_covered` (≥3 approaches), `listing_limit_au`, `approach_coverage`, `has_orbit` and `is_complete_decade` as columns, not row filters. |
+| Label | Carry the cleaned NASA hazard label and `hazardous_flag`; H and MOID remain label inputs and are excluded from M7 features. |
+| Constants | `MIN_EARTH_APPROACHES=3`; `LISTING_CUTOFF_AU=0.2005`; full decades 1900–2190. |
 
-### How it is built
+`run_pipeline.py` runs `build_serving.py` after cleaning and before validation. It reads cleaned core tables, rebuilds both serving tables in one transaction, reconciles their counts and approach totals, and rolls back on failure. The build completed in 0.80 seconds on 2026-12-12. The `--run-time` value is passed by the runner; the build makes no independent time decision. SQL values are bound parameters, not formatted into SQL.
 
-- **A pipeline step.** `run_pipeline.py` runs `src/build_serving.py` after `clean.py` and before `validate.py`, as
-  its own process with a 300 s timeout, and logs it in `pipeline_run` like every other step. It takes
-  `--run-time` from the runner. It imports nothing from a notebook.
-- **One transaction.** `DROP TABLE`, `CREATE TABLE` and both `INSERT … SELECT` statements run between one `BEGIN` and
-  one `COMMIT`. Before the `COMMIT` the build reconciles its own result with the core (rows = resolved asteroids;
-  `SUM(n_earth)` = Earth approaches of resolved asteroids; the decade table's total = the asteroid table's total;
-  past + predicted = all). Any error or mismatch rolls everything back and exits 1.
-  - Shown on 2026-12-09: with a broken schema file the build failed with `exit 1`, the runner stopped with
-    `PIPELINE FAILED at src/build_serving.py with exit code 1`, `validate.py` did not run, and the previous
-    `serving_asteroid` (5,030 rows) and `serving_earth_decade` (65 rows) were still there, unchanged.
-- **Reproducible.** Two fresh builds of the same raw files with `--run-time 2026-12-09T05:00Z`, each in its own
-  copy of the repository, gave identical tables (content hashes over all rows: `serving_asteroid` f0b464994b301488
-  in both, `serving_earth_decade` df44ea4b7f19a0a1 in both).
-- **No value formatted into SQL.** The constants reach SQL as named parameters (`:min_approaches`,
-  `:listing_cutoff_km`, `:first_full_decade`, `:last_full_decade`).
-
-Its log line, from the same run:
-
-```text
-SUMMARY serving_asteroid=5030 serving_earth_decade=65 seconds=0.20 ok=1
-```
-
-### Star or not
-
-**No star: two wide tables (section 3.3 of the M6 brief).**
-
-1. **Every question is answered by one serving table.** Q1, Q2, Q3 and Q5 read `serving_asteroid` only; Q4 reads
-   `serving_earth_decade` only (queries above). No query needs a join.
-2. **What a star would add, and why it isn't worth it.** A star would be a fact table of ~106,000 Earth approaches
-   with a `dim_asteroid` (label, orbit class, orbit) and a `dim_date`. Our questions slice the asteroid by its own
-   attributes, so the asteroid is the unit of analysis, not the approach: Q1–Q3 and Q5 would have to collapse the
-   fact table back to one row per asteroid on every query, which is exactly what `serving_asteroid` stores once.
-   `dim_date` would carry weekdays, holidays and seasons that mean nothing for orbital events (M4 §5); the only time
-   attribute we use is the decade, which is integer arithmetic on the year. The single attribute Q4 slices by, the
-   label, is already a column of `serving_earth_decade`.
-3. **When we would build one.**
-   - **A question at approach grain sliced by several asteroid attributes and finer time**, e.g. "approaches per
-     year by orbit class, label and listing limit": a fact table of approaches with `dim_asteroid` would serve it
-     without one wide table per combination.
-   - **Type 2 history.** If section 3 finds that labels or orbit classes change between NASA retrievals and we
-     keep versions, approaches must join the asteroid version valid at their time; that needs a `dim_asteroid` with
-     validity intervals.
-   - **Another source** with its own entities (e.g. NASA's Sentry impact-risk table): two fact tables sharing a
-     conformed `dim_asteroid`.
-   - **Size** is not the reason today: the build takes 0.2 s for 106,099 Earth approaches (section 4 measures it).
+**No star schema.** Each question reads one serving table: Q1–Q3/Q5 use `serving_asteroid`; Q4 uses `serving_earth_decade`. A fact table at approach grain would force repeated aggregation back to asteroid grain. A date dimension is unnecessary because the only time grouping is UTC decade. A star schema should be reconsidered if future questions analyse individual approaches by several asteroid attributes, require finer calendar attributes, or need Type 2 history.
 
 ---
 
-## 3. History
+## 3. History: Type 1 or Type 2
 
-> **Kişi 2.** One line per descriptive attribute of `serving_asteroid` (name, designation, hazardous, H, MOID,
-> orbit class, eccentricity, inclination, semi-major axis, …): type 1 or type 2, and why. Evidence of change from the
-> raw snapshots (query + result). Changes of identity: the 3 duplicate NASA ids (provisional → numbered, M3 I-08) are
-> one entity, resolved under the numbered id (`asteroid_identity.csv`). The build is type 1 today: it reads the
-> cleaned layer, where the newest `retrieved_at` wins (M5 guarded upsert).
+### Decision
 
-## 4. Physical design
+The serving layer is designed to answer current-state analytical questions. None of Q1–Q5 requires querying an asteroid's attributes as they were at an earlier retrieval date. Therefore, descriptive attributes use **Type 1 history**: the latest cleaned value is retained and previous values are overwritten in the serving layer.
 
-> **Kişi 2.** Sizes, row counts and growth; the 100× date; `EXPLAIN QUERY PLAN` and time for Q1–Q5 against the
-> serving tables (the SQL is in `sql/queries/serving_q*.sql`, the same text `measure.py` should run); indexes
-> (none beyond the primary keys today: measure and say when we would add one); the storage paragraph; views or
-> tables (both serving objects are tables: rebuilt and validated by the pipeline before anyone reads them);
-> `measure.py` output.
+The original NASA JSON responses are preserved as raw snapshots. These snapshots provide evidence of changes over time, but they are not maintained as Type 2 versions in the serving tables.
+
+If future requirements include questions such as "What was the asteroid's hazard classification on a specific retrieval date?", a Type 2 history structure would be necessary.
+
+### Attribute decisions
+
+The following table classifies each descriptive attribute stored in the serving tables. Identifiers and measures are listed separately because they are not descriptive attributes.
+
+| Serving object | Attribute | Type | Reason |
+|---|---|---|---|
+| `serving_asteroid` | `name` | Type 1 | The latest NASA asteroid name is used. Historical name comparisons are not required by the current questions. |
+| `serving_asteroid` | `hazardous` | Type 1 | The current NASA hazard classification is used. Historical hazard classifications are not queried. |
+| `serving_asteroid` | `hazardous_flag` | Type 1 | The latest quality status of the hazard label is retained. Historical quality-status changes are not required. |
+| `serving_asteroid` | `is_sentry_object` | Type 1 | The current Sentry status is sufficient for the project's analytical questions. |
+| `serving_asteroid` | `absolute_magnitude_h` | Type 1 | The latest H value is retained as a hazard-label input. Historical H values are not queried, and H is excluded from M7 model features. |
+| `serving_asteroid` | `moid_au` | Type 1 | The latest MOID value is retained as a hazard-label input. Historical MOID values are not queried, and MOID is excluded from M7 model features. |
+| `serving_asteroid` | `has_orbit` | Type 1 (derived) | Recalculated from the presence of a current cleaned orbit record. |
+| `serving_asteroid` | `orbit_class` | Type 1 | The latest orbital classification is used for current-state analysis. |
+| `serving_asteroid` | `eccentricity` | Type 1 | The latest cleaned orbital solution is used. Historical orbital solutions are not required by Q1–Q5. |
+| `serving_asteroid` | `inclination_deg` | Type 1 | The latest cleaned inclination value is used for current-state analysis. |
+| `serving_asteroid` | `semi_major_axis_au` | Type 1 | The latest cleaned semi-major axis value is used for current-state analysis. |
+| `serving_asteroid` | `perihelion_au` | Type 1 (derived) | Recalculated using the current semi-major axis and eccentricity values. |
+| `serving_asteroid` | `semi_major_axis_flag` | Type 1 (derived) | Recalculated according to the current orbital-data cleaning rules. |
+| `serving_asteroid` | `inclination_flag` | Type 1 (derived) | Recalculated according to the current orbital-data cleaning rules. |
+| `serving_asteroid` | `is_covered` | Type 1 (derived) | Recalculated using the current number of Earth approaches and the coverage threshold. |
+| `serving_asteroid` | `listing_limit_au` | Type 1 (derived) | Recalculated from the current farthest Earth approach and the listing-limit rule. |
+| `serving_asteroid` | `approach_coverage` | Type 1 | Represents the latest cleaned approach-coverage status. Historical coverage status is not queried. |
+| `serving_earth_decade` | `decade` | Not Type 1/2 | A grouping attribute derived from the UTC year of the close-approach event. |
+| `serving_earth_decade` | `hazardous` | Type 1 (inherited) | Inherits the current cleaned hazard classification from the asteroid data. |
+| `serving_earth_decade` | `timing` | Not Type 1/2 | A grouping attribute indicating whether an approach is past or predicted. It comes from the current cleaned timing classification. |
+| `serving_earth_decade` | `is_complete_decade` | Fixed derived rule | Recalculated using the fixed NASA observation window of 1900–2200; it is not a changing source attribute. |
+
+`asteroid_key` and `source_id` are identifiers rather than descriptive attributes. Numerical counts, sums, minima and maxima are measures or additive components, so they are classified separately in Section 2.
+
+The NASA source fields `designation` and estimated diameter bounds are not materialized in `serving_asteroid`, because none of the current serving questions requires them. They are therefore not attributes of the serving table and are not assigned a Type 1/Type 2 classification here.
+
+### Evidence of change from raw snapshots
+
+To evaluate whether Type 1 is appropriate, six complete NASA NeoWs Browse snapshots were compared. Each snapshot contains all 250 pages and 5,000 asteroid records.
+
+| Snapshot | Retrieval date (UTC) | Records |
+|---|---|---:|
+| 1 | 2026-11-29 | 5,000 |
+| 2 | 2026-11-30 (first retrieval) | 5,000 |
+| 3 | 2026-11-30 (second retrieval) | 5,000 |
+| 4 | 2026-12-03 | 5,000 |
+| 5 | 2026-12-04 | 5,000 |
+| 6 | 2026-12-07 | 5,000 |
+
+All six snapshots contain the same 5,000 asteroid IDs. The comparison procedure loads each complete snapshot, matches records by asteroid ID, and compares the selected top-level and nested fields between the first and latest snapshots. It is implemented in `src/compare_snapshots.py` and can be reproduced with:
+
+```bash
+python src/compare_snapshots.py
+```
+
+The baseline-to-latest comparison (2026-11-29 to 2026-12-07) reported:
+
+| Raw NASA field | Asteroids with changed values |
+|---|---:|
+| `name` | 1 |
+| `name_limited` | 1 |
+| `designation` | 0 |
+| `absolute_magnitude_h` | 0 |
+| `is_potentially_hazardous_asteroid` | 0 |
+| `is_sentry_object` | 0 |
+| `estimated_diameter.kilometers.estimated_diameter_min` | 0 |
+| `estimated_diameter.kilometers.estimated_diameter_max` | 0 |
+| `orbital_data.eccentricity` | 280 |
+| `orbital_data.inclination` | 280 |
+| `orbital_data.minimum_orbit_intersection` | 13 |
+| `orbital_data.semi_major_axis` | 280 |
+| `orbital_data.perihelion_distance` | 280 |
+| `orbital_data.aphelion_distance` | 280 |
+| `orbital_data.orbital_period` | 280 |
+| `orbital_data.orbit_class.orbit_class_type` | 0 |
+
+The observed orbital changes were small numerical revisions. They do not require historical serving versions because the current analytical questions use the latest available orbital solution.
+
+**Example:** Asteroid ID `2419624` changed its name from `419624 (2010 SO16)` to `419624 Prithvi (2010 SO16)`. Its `name_limited` value changed from `NULL` to `Prithvi`.
+
+The comparison script reads locally stored raw JSON files without making API requests or modifying the database. It reports complete snapshots, pairwise differences, changed-field counts and example records. The evidence is limited to the six complete snapshots, the 5,000 shared asteroid IDs and the fields examined by the script; it does not imply that no other attributes changed outside this scope.
+
+### Changes of identity
+
+Three pairs of NASA identifiers were identified as duplicate records representing the same physical asteroids. These are identity-resolution cases, not Type 2 historical versions.
+
+| Duplicate source ID | Resolved numbered ID | Evidence |
+|---|---|---|
+| `3430309` | `2614134` | Same provisional designation `(2008 TC4)`, matching H value and the same listed approach. |
+| `3801936` | `2678976` | Same provisional designation `(2018 EH4)` and matching approach; only small H and miss-distance differences were observed. |
+| `54051300` | `2679786` | Same provisional designation `(2020 QG3)`, H value and listed approach. |
+
+These records are resolved under their numbered asteroid IDs using `asteroid_identity_map`. The serving layer includes only records with `identity_flag = 'ok'`, ensuring that each physical asteroid is represented once.
+
+This distinction prevents duplicate identifiers from being treated as separate asteroids or as historical versions of the same entity. `body_alias_map` is separate reference data, not asteroid history. It contains six standard body-name mappings, including `Merc` to `Mercury` and `Juptr` to `Jupiter`.
+
+---
+
+## 4. Physical design, measured
+
+### Database size and rows
+
+The following measurements were produced by `python src/measure.py` after the successful `--skip-ingest` pipeline run `3cd5ddf8` at approximately `2026-12-12T10:55Z`. The serving build completed in 0.80 seconds. Pipeline validation reported 5 PASS, 1 WARN and 0 STOP. The warning concerned data freshness: the newest raw retrieval was 116.7 hours old, above the 36-hour limit.
+
+| Metric | Value |
+|---|---:|
+| Database file | 47,976,448 bytes (45.754 MiB) |
+| SQLite page size | 4,096 bytes |
+| SQLite page count | 11,713 |
+| Freelist pages | 0 |
+
+| Object | Type | Rows |
+|---|---|---:|
+| `approach_clean` | Table | 152,353 |
+| `approaches` | Table | 152,353 |
+| `asteroid_clean` | Table | 5,212 |
+| `asteroid_identity_map` | Table | 3 |
+| `asteroids` | Table | 5,212 |
+| `body_alias_map` | Table | 6 |
+| `orbit_clean` | Table | 5,000 |
+| `orbits` | Table | 5,000 |
+| `quarantine` | Table | 0 |
+| `serving_asteroid` | Table | 5,209 |
+| `serving_earth_decade` | Table | 65 |
+| `v_approach_clean` | View | 152,353 returned rows |
+| `v_asteroid_clean` | View | 5,212 returned rows |
+
+### Growth and 100× estimate
+
+Growth is calculated automatically by `src/measure.py` using successful `src/clean.py` observations recorded in `data/pipeline_log.db`. The measurement extracts the `approach_clean` row count from each successful clean-step summary and uses the corresponding step finish time.
+
+| Observation | UTC | Rows |
+|---|---|---:|
+| First successful observation | 2026-11-30 08:56:58 | 151,842 |
+| Latest successful observation | 2026-12-12 10:56:03 | 152,353 |
+| Elapsed time | 12.08 days | — |
+| Net increase | — | +511 |
+| Average observed net growth | — | **42.29 rows/day** |
+
+The largest tables are `approach_clean` and `approaches`, both containing 152,353 rows. The 100× target is 15,235,300 rows, requiring 15,082,947 additional rows. At the observed net growth rate of 42.29 rows/day, the linear projection is approximately 356,639 days or **976.4 years**.
+
+A 100× extrapolation of the current database file size is approximately **4.47 GiB**. These are arithmetic projections based on a short and uneven observation period, not forecasts or benchmark results. The pipeline log includes runs with no additional rows, so the actual growth rate may change.
+
+### Q1–Q5 plans and timings
+
+`measure.py` opens `data/asteroids.db` in read-only mode, enables `PRAGMA query_only`, performs one warm-up execution and reports five complete-fetch timings for each serving query. The following times are from the latest run on 2026-12-12. Times are machine-dependent; plans and row counts describe the measured database.
+
+| Query | Rows returned | Five runs (ms) | Median (ms) |
+|---|---:|---|---:|
+| Q1 | 2 | 12.969, 12.811, 12.515, 12.452, 12.413 | **12.515** |
+| Q2 | 8 | 23.475, 23.601, 23.684, 23.354, 23.278 | **23.475** |
+| Q3 | 10 | 10.811, 10.780, 10.623, 10.583, 10.519 | **10.623** |
+| Q4 | 33 | 0.339, 0.324, 0.320, 0.335, 0.318 | **0.324** |
+| Q5 | 3,473 | 9.759, 9.760, 9.747, 9.429, 9.217 | **9.747** |
+
+**Execution plans (SQLite `EXPLAIN QUERY PLAN`):**
+
+```text
+Q1
+2|0|0 CO-ROUTINE ranked
+5|2|0 CO-ROUTINE (subquery-3)
+8|5|0 CO-ROUTINE (subquery-4)
+11|8|216 SCAN serving_asteroid
+25|8|0 USE TEMP B-TREE FOR ORDER BY
+42|5|214 SCAN (subquery-4)
+98|5|0 USE TEMP B-TREE FOR ORDER BY
+116|2|214 SCAN (subquery-3)
+170|0|214 SCAN ranked
+182|0|0 USE TEMP B-TREE FOR GROUP BY
+224|0|0 USE TEMP B-TREE FOR ORDER BY
+
+Q2
+2|0|0 CO-ROUTINE ranked
+5|2|0 CO-ROUTINE (subquery-4)
+8|5|0 CO-ROUTINE (subquery-5)
+11|8|216 SCAN serving_asteroid
+30|8|0 USE TEMP B-TREE FOR ORDER BY
+50|5|206 SCAN (subquery-5)
+112|5|0 USE TEMP B-TREE FOR ORDER BY
+133|2|206 SCAN (subquery-4)
+192|0|206 SCAN r
+204|0|0 USE TEMP B-TREE FOR GROUP BY
+243|0|0 CORRELATED SCALAR SUBQUERY 2
+248|243|216 SCAN s
+273|0|0 USE TEMP B-TREE FOR ORDER BY
+
+Q3
+2|0|0 CO-ROUTINE binned
+5|2|0 CO-ROUTINE (subquery-3)
+8|5|216 SCAN serving_asteroid
+25|5|0 USE TEMP B-TREE FOR ORDER BY
+41|2|206 SCAN (subquery-3)
+88|0|206 SCAN binned
+91|0|0 USE TEMP B-TREE FOR GROUP BY
+
+Q4
+8|0|225 SCAN serving_earth_decade USING INDEX sqlite_autoindex_serving_earth_decade_1
+11|0|0 USE TEMP B-TREE FOR GROUP BY
+
+Q5
+2|0|216 SCAN serving_asteroid
+```
+
+`SCAN` is appropriate for the current small serving tables. Q1–Q3 also use temporary B-trees for ordering or grouping. Q2 has the highest median execution time (23.475 ms) and performs a second scan through a correlated scalar subquery. All five query medians are below 24 ms on the measured database.
+
+### Indexes
+
+The current measured serving-layer index configuration is:
+
+| Index | Used by | Measured plan | Decision |
+|---|---|---|---|
+| No secondary index on `serving_asteroid` | Q1, Q2, Q3 and Q5 | Full table scans; Q1–Q3 also use temporary B-trees. | No additional index is justified by the current row count and measured query times. Reconsider as the table grows or query latency increases materially. |
+| `sqlite_autoindex_serving_earth_decade_1` (composite primary key) | Q4 | `SCAN serving_earth_decade USING INDEX sqlite_autoindex_serving_earth_decade_1` | Retained as the index enforcing the table's composite primary key; it is not an added secondary index. |
+
+No secondary index beyond the primary-key structure is currently justified. The current workload scans a 5,209-row `serving_asteroid` table and all query medians are below 24 ms. Adding an index would add storage and rebuild work without a demonstrated query benefit. Q2 should be reconsidered first if the dataset grows or its performance degrades. Any future candidate should be tested on a database copy, recording the plan and latency before and after, the serving build time with and without the index, and the database file size with and without it. For serving tables rebuilt on every run, a future index should be created after the INSERT, inside the build transaction.
+
+### The storage choice
+
+SQLite is appropriate for the current local batch workflow: the database file is 45.754 MiB, the largest table contains 152,353 rows, the serving build took 0.80 seconds, and all five query medians are below 24 ms. There is no demonstrated need for concurrent multi-writer access or a separate database service. At 100×, benchmark serving build time, Q2 latency, storage and concurrency before considering PostgreSQL or a columnar store; file size alone is not a reason to migrate.
+
+### Views or tables
+
+| Serving object | Choice | Reason |
+|---|---|---|
+| `serving_asteroid` | Physical table, rebuilt by pipeline | Stores identity resolution, per-asteroid approach aggregates and coverage once; reconciled before queries read it. |
+| `serving_earth_decade` | Physical table, rebuilt by pipeline | Stores decade/label/timing aggregates and additive components once; Q4 reads 65 prepared rows. |
+
+### Complete `measure.py` output (2026-12-12)
+
+The following is the output from the latest `python src/measure.py` execution. The local absolute path is represented as the repository-relative path so the document does not depend on a particular machine's folder name.
+
+```text
+========================================================================
+NASA DATA PIPELINE - PHYSICAL DESIGN MEASUREMENTS
+========================================================================
+Database: data/asteroids.db
+File size: 47,976,448 bytes
+File size: 45.754 MiB
+Page count: 11,713
+Page size: 4,096 bytes
+Freelist pages: 0
+
+========================================================================
+ALL DATABASE TABLES AND ROW COUNTS
+========================================================================
+TABLE | approach_clean                 |      152,353 rows
+TABLE | approaches                     |      152,353 rows
+TABLE | asteroid_clean                 |        5,212 rows
+TABLE | asteroid_identity_map          |            3 rows
+TABLE | asteroids                      |        5,212 rows
+TABLE | body_alias_map                 |            6 rows
+TABLE | orbit_clean                    |        5,000 rows
+TABLE | orbits                         |        5,000 rows
+TABLE | quarantine                     |            0 rows
+TABLE | serving_asteroid               |        5,209 rows
+TABLE | serving_earth_decade           |           65 rows
+VIEW  | v_approach_clean               |      152,353 rows
+VIEW  | v_asteroid_clean               |        5,212 rows
+
+========================================================================
+DATA GROWTH AND 100x PROJECTION
+========================================================================
+Growth source table: approach_clean
+Current approach_clean rows: 152,353
+Largest table(s): approach_clean, approaches (152,353 rows)
+
+Successful clean observations: 6
+First observation: 2026-11-30T08:56:58+00:00 | 151,842 rows
+Latest observation: 2026-12-12T10:56:03+00:00 | 152,353 rows
+Elapsed time: 12.08 days
+Net row increase: +511
+Average observed growth: 42.29 rows/day
+
+100x target: 15,235,300 rows
+Additional rows required: 15,082,947
+Estimated time to 100x: 356,639 days
+Estimated time to 100x: 976.4 years
+
+100x database file-size extrapolation: 4.47 GiB
+NOTE: This is a linear extrapolation from observed growth, not a forecast or a 100x benchmark.
+
+========================================================================
+SERVING TABLE INDEXES
+========================================================================
+
+serving_asteroid:
+  No indexes
+
+serving_earth_decade:
+  (0, 'sqlite_autoindex_serving_earth_decade_1', 1, 'pk', 0)
+
+========================================================================
+QUERY PLANS AND PERFORMANCE
+========================================================================
+
+========================================================================
+QUERY: serving_q1_gap.sql
+========================================================================
+
+EXPLAIN QUERY PLAN:
+  2 | 0 | 0 | CO-ROUTINE ranked
+  5 | 2 | 0 | CO-ROUTINE (subquery-3)
+  8 | 5 | 0 | CO-ROUTINE (subquery-4)
+  11 | 8 | 216 | SCAN serving_asteroid
+  25 | 8 | 0 | USE TEMP B-TREE FOR ORDER BY
+  42 | 5 | 214 | SCAN (subquery-4)
+  98 | 5 | 0 | USE TEMP B-TREE FOR ORDER BY
+  116 | 2 | 214 | SCAN (subquery-3)
+  170 | 0 | 214 | SCAN ranked
+  182 | 0 | 0 | USE TEMP B-TREE FOR GROUP BY
+  224 | 0 | 0 | USE TEMP B-TREE FOR ORDER BY
+
+PERFORMANCE:
+  Result rows: 2
+  Measured runs: 5
+  Five runs (ms): 12.969, 12.811, 12.515, 12.452, 12.413
+  Median: 12.515 ms
+
+========================================================================
+QUERY: serving_q2_gap_by_class.sql
+========================================================================
+
+EXPLAIN QUERY PLAN:
+  2 | 0 | 0 | CO-ROUTINE ranked
+  5 | 2 | 0 | CO-ROUTINE (subquery-4)
+  8 | 5 | 0 | CO-ROUTINE (subquery-5)
+  11 | 8 | 216 | SCAN serving_asteroid
+  30 | 8 | 0 | USE TEMP B-TREE FOR ORDER BY
+  50 | 5 | 206 | SCAN (subquery-5)
+  112 | 5 | 0 | USE TEMP B-TREE FOR ORDER BY
+  133 | 2 | 206 | SCAN (subquery-4)
+  192 | 0 | 206 | SCAN r
+  204 | 0 | 0 | USE TEMP B-TREE FOR GROUP BY
+  243 | 0 | 0 | CORRELATED SCALAR SUBQUERY 2
+  248 | 243 | 216 | SCAN s
+  273 | 0 | 0 | USE TEMP B-TREE FOR ORDER BY
+
+PERFORMANCE:
+  Result rows: 8
+  Measured runs: 5
+  Five runs (ms): 23.475, 23.601, 23.684, 23.354, 23.278
+  Median: 23.475 ms
+
+========================================================================
+QUERY: serving_q3_orbit_size.sql
+========================================================================
+
+EXPLAIN QUERY PLAN:
+  2 | 0 | 0 | CO-ROUTINE binned
+  5 | 2 | 0 | CO-ROUTINE (subquery-3)
+  8 | 5 | 216 | SCAN serving_asteroid
+  25 | 5 | 0 | USE TEMP B-TREE FOR ORDER BY
+  41 | 2 | 206 | SCAN (subquery-3)
+  88 | 0 | 206 | SCAN binned
+  91 | 0 | 0 | USE TEMP B-TREE FOR GROUP BY
+
+PERFORMANCE:
+  Result rows: 10
+  Measured runs: 5
+  Five runs (ms): 10.811, 10.780, 10.623, 10.583, 10.519
+  Median: 10.623 ms
+
+========================================================================
+QUERY: serving_q4_decades.sql
+========================================================================
+
+EXPLAIN QUERY PLAN:
+  8 | 0 | 225 | SCAN serving_earth_decade USING INDEX sqlite_autoindex_serving_earth_decade_1
+  11 | 0 | 0 | USE TEMP B-TREE FOR GROUP BY
+
+PERFORMANCE:
+  Result rows: 33
+  Measured runs: 5
+  Five runs (ms): 0.339, 0.324, 0.320, 0.335, 0.318
+  Median: 0.324 ms
+
+========================================================================
+QUERY: serving_q5_training.sql
+========================================================================
+
+EXPLAIN QUERY PLAN:
+  2 | 0 | 216 | SCAN serving_asteroid
+
+PERFORMANCE:
+  Result rows: 3,473
+  Measured runs: 5
+  Five runs (ms): 9.759, 9.760, 9.747, 9.429, 9.217
+  Median: 9.747 ms
+
+========================================================================
+MEASUREMENTS COMPLETED
+Database connection: READ ONLY
+Pipeline log connection: READ ONLY
+Warm-up runs/query: 1
+Measured runs/query: 5
+========================================================================
+```
+
+---
 
 ## 5. Validation
 
-> **Kişi 3.** The serving checks in `validate.py` (reconciliation, each record exactly once, no record without its
-> source row, additive parts agree, coverage WARN) and each STOP check's failure drill. `build_serving.py` already
-> reconciles inside its own transaction (section 2); `validate.py` checks it again from outside, after the commit.
+> **Kişi 3.** Document serving reconciliation, exactly-once and source-row checks, additive-part checks, coverage warning and each STOP failure drill. The build already performs transactional reconciliation before commit.
 
-## 6. What this design doesn't handle
+## 6. What this design does not handle
 
-> **Everyone.**
+> **Everyone.** List questions that this design cannot answer efficiently and the first design change required.
