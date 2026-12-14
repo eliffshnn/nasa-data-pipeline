@@ -228,7 +228,7 @@ FROM pipeline_run p GROUP BY run_id ORDER BY MIN(started_at) DESC LIMIT 10;
 
 | Check | ALARM when | Threshold and reason |
 |---|---|---|
-| Last success | a scheduled run failed and no full run has succeeded since, or no run with all four steps at exit 0 within the limit | at once for a failure; 48 h = 2 × the daily interval: two runs missed or failed in a row |
+| Last success | a scheduled run failed and no full run has succeeded since, or no full run (from ingest to validate, every step exit 0; M6 added build_serving) within the limit | at once for a failure; 48 h = 2 × the daily interval: two runs missed or failed in a row |
 | Gaps | two consecutive scheduled runs in the last 7 days are more than the limit apart | 36 h = the 24 h interval + 12 h slack for a late start or a slow ingest, so one missed run (a 48 h gap) raises it |
 | Completeness | a day in the last 7 has no feed file covering it that is loaded in the database (retrieved no later than the newest `retrieved_at`) | 7 days, because one NeoWs feed request covers at most 7 days |
 | Freshness | the newest `retrieved_at` in `asteroids`, `orbits` or `approaches` is older than the limit | 36 h = one interval + 12 h slack |
