@@ -198,7 +198,305 @@ This distinction prevents duplicate identifiers from being treated as separate a
 
 ### Database size and rows
 
-The following measurements were produced by `python src/measure.py` after the successful `--skip-ingest` pipeline run `3cd5ddf8` at approximately `2026-12-12T10:55Z`. The serving build completed in 0.80 seconds. Pipeline validation reported 5 PASS, 1 WARN and 0 STOP. The warning concerned data freshness: the newest raw retrieval was 116.7 hours old, above the 36-hour limit.
+The following measurements were produced by `python src/measure.py` after the successful `--skip-ingest` pipeline run `09d15900` at approximately `2026-12-14T17:44Z`. The serving build completed in 0.81 seconds. Pipeline validation reported 11 PASS, 1 WARN and 0 STOP. The warning concerned data freshness: the newest raw retrieval was 171.5 hours old, above the 36-hour limit.
+
+| Metric | Value |
+|---|---:|
+| Database file | 47,976,448 bytes (45.754 MiB) |
+| SQLite page size | 4,096 bytes |
+| SQLite page count | 11,713 |
+| Freelist pages | 0 |
+
+| Object | Type | Rows |
+|---|---|---:|
+| `approach_clean` | Table | 152,353 |
+| `approaches` | Table | 152,353 |
+| `asteroid_clean` | Table | 5,212 |
+| `asteroid_identity_map` | Table | 3 |
+| `asteroids` | Table | 5,212 |
+| `body_alias_map` | Table | 6 |
+| `orbit_clean` | Table | 5,000 |
+| `orbits` | Table | 5,000 |
+| `quarantine` | Table | 0 |
+| `serving_asteroid` | Table | 5,209 |
+| `serving_earth_decade` | Table | 65 |
+| `v_approach_clean` | View | 152,353 returned rows |
+| `v_asteroid_clean` | View | 5,212 returned rows |
+
+### Growth and 100× estimate
+
+Growth is calculated automatically by `src/measure.py` using successful `src/clean.py` observations recorded in `data/pipeline_log.db`. The measurement extracts the `approach_clean` row count from each successful clean-step summary and uses the corresponding step finish time.
+
+| Observation | UTC | Rows |
+|---|---|---:|
+| First successful observation | 2026-11-30 08:56:58 | 151,842 |
+| Latest successful observation | 2026-12-14 17:45:50 | 152,353 |
+| Elapsed time | 14.37 days | — |
+| Net increase | — | +511 |
+| Average observed net growth | — | **35.57 rows/day** |
+
+The largest tables are `approach_clean` and `approaches`, both containing 152,353 rows. The 100× target is 15,235,300 rows, requiring 15,082,947 additional rows. At the observed net growth rate of 35.57 rows/day, the linear projection is approximately 424,072 days or **1,161.1 years**.
+
+A 100× extrapolation of the current database file size is approximately **4.47 GiB**. These are arithmetic projections based on a short and uneven observation period, not forecasts or benchmark results. The pipeline log includes runs with no additional rows, so the actual growth rate may change.
+
+### Q1–Q5 plans and timings
+
+`measure.py` opens `data/asteroids.db` in read-only mode, enables `PRAGMA query_only`, performs one warm-up execution and reports five complete-fetch timings for each serving query. The following times are from the latest run on 2026-12-14. Times are machine-dependent; plans and row counts describe the measured database.
+
+| Query | Rows returned | Five runs (ms) | Median (ms) |
+|---|---:|---|---:|
+| Q1 | 2 | 13.699, 13.607, 16.029, 14.804, 14.613 | **14.613** |
+| Q2 | 8 | 26.843, 25.563, 27.133, 26.074, 25.099 | **26.074** |
+| Q3 | 10 | 12.480, 11.630, 11.729, 11.633, 11.830 | **11.729** |
+| Q4 | 33 | 0.660, 0.644, 0.946, 0.596, 0.415 | **0.644** |
+| Q5 | 3,473 | 10.762, 10.283, 10.012, 10.150, 10.477 | **10.283** |
+
+**Execution plans (SQLite `EXPLAIN QUERY PLAN`):**
+
+```text
+Q1
+2|0|0 CO-ROUTINE ranked
+5|2|0 CO-ROUTINE (subquery-3)
+8|5|0 CO-ROUTINE (subquery-4)
+11|8|216 SCAN serving_asteroid
+25|8|0 USE TEMP B-TREE FOR ORDER BY
+42|5|214 SCAN (subquery-4)
+98|5|0 USE TEMP B-TREE FOR ORDER BY
+116|2|214 SCAN (subquery-3)
+170|0|214 SCAN ranked
+182|0|0 USE TEMP B-TREE FOR GROUP BY
+224|0|0 USE TEMP B-TREE FOR ORDER BY
+
+Q2
+2|0|0 CO-ROUTINE ranked
+5|2|0 CO-ROUTINE (subquery-4)
+8|5|0 CO-ROUTINE (subquery-5)
+11|8|216 SCAN serving_asteroid
+30|8|0 USE TEMP B-TREE FOR ORDER BY
+50|5|206 SCAN (subquery-5)
+112|5|0 USE TEMP B-TREE FOR ORDER BY
+133|2|206 SCAN (subquery-4)
+192|0|206 SCAN r
+204|0|0 USE TEMP B-TREE FOR GROUP BY
+243|0|0 CORRELATED SCALAR SUBQUERY 2
+248|243|216 SCAN s
+273|0|0 USE TEMP B-TREE FOR ORDER BY
+
+Q3
+2|0|0 CO-ROUTINE binned
+5|2|0 CO-ROUTINE (subquery-3)
+8|5|216 SCAN serving_asteroid
+25|5|0 USE TEMP B-TREE FOR ORDER BY
+41|2|206 SCAN (subquery-3)
+88|0|206 SCAN binned
+91|0|0 USE TEMP B-TREE FOR GROUP BY
+
+Q4
+8|0|225 SCAN serving_earth_decade USING INDEX sqlite_autoindex_serving_earth_decade_1
+11|0|0 USE TEMP B-TREE FOR GROUP BY
+
+Q5
+2|0|216 SCAN serving_asteroid
+```
+
+`SCAN` is appropriate for the current small serving tables. Q1–Q3 also use temporary B-trees for ordering or grouping. Q2 has the highest median execution time (26.074 ms) and performs a second scan through a correlated scalar subquery. Q1, Q3, Q4 and Q5 have median execution times below 15 ms on the measured database.
+
+### Indexes
+
+The current measured serving-layer index configuration is:
+
+| Index | Used by | Measured plan | Decision |
+|---|---|---|---|
+| No secondary index on `serving_asteroid` | Q1, Q2, Q3 and Q5 | Full table scans; Q1–Q3 also use temporary B-trees. | No additional index is currently justified by the measured workload. Reconsider as the table grows or query latency increases materially. |
+| `sqlite_autoindex_serving_earth_decade_1` (composite primary key) | Q4 | `SCAN serving_earth_decade USING INDEX sqlite_autoindex_serving_earth_decade_1` | Retained as the index enforcing the table's composite primary key; it is not an added secondary index. |
+
+No secondary index beyond the primary-key structure is currently justified. The current workload scans a 5,209-row `serving_asteroid` table. Q2 is the slowest query at 26.074 ms and uses a correlated scalar subquery with a second scan. The current execution plan does not demonstrate that a simple secondary index would eliminate this work. Adding an index would introduce additional storage and rebuild costs without a demonstrated query benefit. Q2 should be investigated first if the dataset grows or its performance degrades. Any future candidate should be tested on a database copy, recording the plan and latency before and after, the serving build time with and without the index, and the database file size with and without it. For serving tables rebuilt on every run, a future index should be created after the INSERT, inside the build transaction.
+
+### The storage choice
+
+SQLite is appropriate for the current local batch workflow: the database file is 45.754 MiB, the largest table contains 152,353 rows, the serving build took 0.81 seconds, and the five query medians range from 0.644 ms to 26.074 ms. Q2 is the slowest query and should be monitored as the dataset grows. There is no demonstrated need for concurrent multi-writer access or a separate database service. At 100×, benchmark serving build time, Q2 latency, storage and concurrency before considering PostgreSQL or a columnar store; file size alone is not a reason to migrate.
+
+### Views or tables
+
+| Serving object | Choice | Reason |
+|---|---|---|
+| `serving_asteroid` | Physical table, rebuilt by pipeline | Stores identity resolution, per-asteroid approach aggregates and coverage once; reconciled before queries read it. |
+| `serving_earth_decade` | Physical table, rebuilt by pipeline | Stores decade/label/timing aggregates and additive components once; Q4 reads 65 prepared rows. |
+
+### Complete `measure.py` output (2026-12-14)
+
+The following is the output from the latest `python src/measure.py` execution. The local absolute path is represented as the repository-relative path so the document does not depend on a particular machine's folder name.
+
+```text
+========================================================================
+NASA DATA PIPELINE - PHYSICAL DESIGN MEASUREMENTS
+========================================================================
+Database: data/asteroids.db
+File size: 47,976,448 bytes
+File size: 45.754 MiB
+Page count: 11,713
+Page size: 4,096 bytes
+Freelist pages: 0
+
+========================================================================
+ALL DATABASE TABLES AND ROW COUNTS
+========================================================================
+TABLE | approach_clean                 |      152,353 rows
+TABLE | approaches                     |      152,353 rows
+TABLE | asteroid_clean                 |        5,212 rows
+TABLE | asteroid_identity_map          |            3 rows
+TABLE | asteroids                      |        5,212 rows
+TABLE | body_alias_map                 |            6 rows
+TABLE | orbit_clean                    |        5,000 rows
+TABLE | orbits                         |        5,000 rows
+TABLE | quarantine                     |            0 rows
+TABLE | serving_asteroid               |        5,209 rows
+TABLE | serving_earth_decade           |           65 rows
+VIEW  | v_approach_clean               |      152,353 rows
+VIEW  | v_asteroid_clean               |        5,212 rows
+
+========================================================================
+DATA GROWTH AND 100x PROJECTION
+========================================================================
+Growth source table: approach_clean
+Current approach_clean rows: 152,353
+Largest table(s): approach_clean, approaches (152,353 rows)
+
+Successful clean observations: 7
+First observation: 2026-11-30T08:56:58+00:00 | 151,842 rows
+Latest observation: 2026-12-14T17:45:50+00:00 | 152,353 rows
+Elapsed time: 14.37 days
+Net row increase: +511
+Average observed growth: 35.57 rows/day
+
+100x target: 15,235,300 rows
+Additional rows required: 15,082,947
+Estimated time to 100x: 424,072 days
+Estimated time to 100x: 1,161.1 years
+
+100x database file-size extrapolation: 4.47 GiB
+NOTE: This is a linear extrapolation from observed growth, not a forecast or a 100x benchmark.
+
+========================================================================
+SERVING TABLE INDEXES
+========================================================================
+
+serving_asteroid:
+  No indexes
+
+serving_earth_decade:
+  (0, 'sqlite_autoindex_serving_earth_decade_1', 1, 'pk', 0)
+
+========================================================================
+QUERY PLANS AND PERFORMANCE
+========================================================================
+
+========================================================================
+QUERY: serving_q1_gap.sql
+========================================================================
+
+EXPLAIN QUERY PLAN:
+  2 | 0 | 0 | CO-ROUTINE ranked
+  5 | 2 | 0 | CO-ROUTINE (subquery-3)
+  8 | 5 | 0 | CO-ROUTINE (subquery-4)
+  11 | 8 | 216 | SCAN serving_asteroid
+  25 | 8 | 0 | USE TEMP B-TREE FOR ORDER BY
+  42 | 5 | 214 | SCAN (subquery-4)
+  98 | 5 | 0 | USE TEMP B-TREE FOR ORDER BY
+  116 | 2 | 214 | SCAN (subquery-3)
+  170 | 0 | 214 | SCAN ranked
+  182 | 0 | 0 | USE TEMP B-TREE FOR GROUP BY
+  224 | 0 | 0 | USE TEMP B-TREE FOR ORDER BY
+
+PERFORMANCE:
+  Result rows: 2
+  Measured runs: 5
+  Five runs (ms): 13.699, 13.607, 16.029, 14.804, 14.613
+  Median: 14.613 ms
+
+========================================================================
+QUERY: serving_q2_gap_by_class.sql
+========================================================================
+
+EXPLAIN QUERY PLAN:
+  2 | 0 | 0 | CO-ROUTINE ranked
+  5 | 2 | 0 | CO-ROUTINE (subquery-4)
+  8 | 5 | 0 | CO-ROUTINE (subquery-5)
+  11 | 8 | 216 | SCAN serving_asteroid
+  30 | 8 | 0 | USE TEMP B-TREE FOR ORDER BY
+  50 | 5 | 206 | SCAN (subquery-5)
+  112 | 5 | 0 | USE TEMP B-TREE FOR ORDER BY
+  133 | 2 | 206 | SCAN (subquery-4)
+  192 | 0|206 SCAN r
+  204 | 0 | 0 | USE TEMP B-TREE FOR GROUP BY
+  243 | 0 | 0 | CORRELATED SCALAR SUBQUERY 2
+  248 | 243 | 216 | SCAN s
+  273 | 0 | 0 | USE TEMP B-TREE FOR ORDER BY
+
+PERFORMANCE:
+  Result rows: 8
+  Measured runs: 5
+  Five runs (ms): 26.843, 25.563, 27.133, 26.074, 25.099
+  Median: 26.074 ms
+
+========================================================================
+QUERY: serving_q3_orbit_size.sql
+========================================================================
+
+EXPLAIN QUERY PLAN:
+  2 | 0 | 0 | CO-ROUTINE binned
+  5 | 2 | 0 | CO-ROUTINE (subquery-3)
+  8 | 5 | 216 | SCAN serving_asteroid
+  25 | 5 | 0 | USE TEMP B-TREE FOR ORDER BY
+  41 | 2 | 206 | SCAN (subquery-3)
+  88 | 0 | 206 | SCAN binned
+  91 | 0 | 0 | USE TEMP B-TREE FOR GROUP BY
+
+PERFORMANCE:
+  Result rows: 10
+  Measured runs: 5
+  Five runs (ms): 12.480, 11.630, 11.729, 11.633, 11.830
+  Median: 11.729 ms
+
+========================================================================
+QUERY: serving_q4_decades.sql
+========================================================================
+
+EXPLAIN QUERY PLAN:
+  8 | 0 | 225 | SCAN serving_earth_decade USING INDEX sqlite_autoindex_serving_earth_decade_1
+  11 | 0 | 0 | USE TEMP B-TREE FOR GROUP BY
+
+PERFORMANCE:
+  Result rows: 33
+  Measured runs: 5
+  Five runs (ms): 0.660, 0.644, 0.946, 0.596, 0.415
+  Median: 0.644 ms
+
+========================================================================
+QUERY: serving_q5_training.sql
+========================================================================
+
+EXPLAIN QUERY PLAN:
+  2 | 0 | 216 | SCAN serving_asteroid
+
+PERFORMANCE:
+  Result rows: 3,473
+  Measured runs: 5
+  Five runs (ms): 10.762, 10.283, 10.012, 10.150, 10.477
+  Median: 10.283 ms
+
+========================================================================
+MEASUREMENTS COMPLETED
+Database connection: READ ONLY
+Pipeline log connection: READ ONLY
+Warm-up runs/query: 1
+Measured runs/query: 5
+========================================================================
+```
+
+### Database size and rows
+
+The following measurements were produced by `python src/measure.py` after the successful `--skip-ingest` pipeline run `09d15900` at approximately `2026-12-14T17:44Z`. The serving build completed in 0.81 seconds. Pipeline validation reported 11 PASS, 1 WARN and 0 STOP. The warning concerned data freshness: the newest raw retrieval was 171.5 hours old, above the 36-hour limit.
 
 | Metric | Value |
 |---|---:|
