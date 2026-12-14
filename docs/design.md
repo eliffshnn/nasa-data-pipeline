@@ -583,4 +583,21 @@ table still holds it (Serving orphans).
 
 ## 6. What this design does not handle
 
-> **Everyone.** List questions that this design cannot answer efficiently and the first design change required.
+The design answers Q1–Q5 from one table each, on the latest retrieval. Each row below is a question it cannot
+answer, or can answer only by going back to the core tables, and the first change we would make for it.
+
+| Question it does not answer | Why not | First design change |
+|---|---|---|
+| "What was this asteroid's orbit, or its hazard label, on a given date?" | Every attribute is type 1 (section 3): a new retrieval overwrites the old value. Between 2026-11-29 and 12-07, 280 asteroids had their orbit revised and 13 their MOID; the old values are only in the raw files. | A type 2 `asteroid_version` table (attributes + `valid_from` / `valid_to` from `retrieved_at`), built from the raw snapshots, with `serving_asteroid` as its current rows. |
+| "How often did NASA move a predicted approach, and by how much?" | `approaches` keeps one row per approach and the guarded upsert replaces it with the newest retrieval, so earlier predictions of the same pass are lost. `timing` is also judged at the run time: a pass moves from predicted to past between runs. | Keep approach snapshots (one row per approach and retrieval) in the core, before any serving change. |
+| "How many approaches per year, by orbit class and label?" | `serving_earth_decade` is decade × label × timing only; orbit class and finer time are not in it. Answering means going back to the 106,812 Earth approaches and joining the asteroid. | The star of section 2: an approach fact table with `dim_asteroid`. A year column on the fact is enough; no calendar dimension. |
+| "How many distinct asteroids pass Earth in each decade?" | A distinct count is non-additive (one asteroid passes in many decades), so it was not stored (section 2). | Add `n_asteroids` per decade group, marked "do not sum across rows"; or answer it from the fact table above. |
+| "What is the median miss distance per decade?" | Only sums, counts and the minimum are stored; a median cannot be rebuilt from them. | A miss-distance histogram per decade group (fixed bins, additive counts), or the fact table above. |
+| "How close do hazardous asteroids come to Venus or Mars?" | Both tables keep Earth approaches only. 45,534 of the 152,346 approaches with a miss distance (30%) are to other bodies and reach no serving table. | `orbiting_body` as a column of the decade table's grain, and per-body columns or rows in the asteroid table. |
+| "Do larger asteroids come closer?" | Estimated diameter is not materialized (section 3). | Add the diameter bounds to `serving_asteroid`, marked like H as derived from H, so M7 can leave them out (label leakage). |
+| "What share of all near-Earth asteroids is hazardous?" | The data is a sample: the 5,000 asteroids of NASA's first 250 browse pages plus the feed (M4). No serving design fixes that. | An ingestion change first: page through the whole browse list, or add a population source; only then a population question. |
+
+**What is not a limit today.** Size: the database is 46 MiB and every serving query's median time is under 24 ms (section 4).
+Concurrency: one batch writer on one laptop, and readers who see either the old tables or the new ones (one
+transaction). Both change with the first question above: type 2 history grows with every retrieval, not with
+new asteroids, so section 4's growth estimate would have to be measured again.
