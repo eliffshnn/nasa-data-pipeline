@@ -1,0 +1,45 @@
+============================================================
+VALIDATOR STOP SELF-TEST (M3 + M5 + M6) · source asteroids.db
+============================================================
+
+Baseline, unchanged copy: exit 0, STOP checks: none
+
+1. Row count equality — broken: one asteroid_clean row deleted
+   exit 1; STOP checks: Row count equality, Serving reconciliation, Serving orphans, Serving additive parts
+   [PASS] Row count equality raised STOP
+
+2. Impossible values — broken: one eccentricity set to 1.5
+   exit 1; STOP checks: Impossible values
+   [PASS] Impossible values raised STOP
+
+3. Foreign key integrity — broken: resolved_asteroid_key pointing to an asteroid that does not exist
+   exit 1; STOP checks: Foreign key integrity
+   [PASS] Foreign key integrity raised STOP
+
+4. Freshness — broken: every raw row deleted (no data at all)
+   exit 1; STOP checks: Row count equality, Foreign key integrity, Freshness, Serving orphans
+   [PASS] Freshness raised STOP
+
+5. Serving tables present — broken: serving_earth_decade dropped (the build never committed it)
+   exit 1; STOP checks: Serving tables present
+   [PASS] Serving tables present raised STOP
+
+6. Serving reconciliation — broken: one asteroid's n_earth and n_earth_predicted raised by 1
+   exit 1; STOP checks: Serving reconciliation, Serving additive parts
+   [PASS] Serving reconciliation raised STOP
+
+7. Serving exactly once — broken: a resolved duplicate NASA id given its own serving row (counted twice)
+   exit 1; STOP checks: Serving reconciliation, Serving exactly once, Serving additive parts
+   [PASS] Serving exactly once raised STOP
+
+8. Serving orphans — broken: a serving_asteroid row for an asteroid key that is in no core table
+   exit 1; STOP checks: Foreign key integrity, Serving reconciliation, Serving orphans, Serving additive parts
+   [PASS] Serving orphans raised STOP
+
+9. Serving additive parts — broken: one approach moved between two decade groups (every total still equal)
+   exit 1; STOP checks: Serving additive parts
+   [PASS] Serving additive parts raised STOP
+
+============================================================
+SELF-TEST RESULT: 9/9 passed
+============================================================

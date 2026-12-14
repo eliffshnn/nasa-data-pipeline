@@ -7,17 +7,19 @@ M5 changes: one connect() (db.py); freshness measured from the pipeline's run ti
 against typical scheduled runs (read from data/pipeline_log.db); no WARN that fires on every run
 (missingness has a threshold; coverage and timing are INFO). Last line: SUMMARY pass=.. warn=.. stop=..
 """
+import io
 import re
 import shutil
 import sqlite3
 import statistics
 import sys
 import tempfile
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
+from build_serving import FIRST_FULL_DECADE, LAST_FULL_DECADE, MIN_EARTH_APPROACHES
 from db import DB_PATH, PROJECT_ROOT, connect, format_run_time, run_time_from_args
 
 LOG_DB = PROJECT_ROOT / "data" / "pipeline_log.db"
@@ -357,6 +359,214 @@ def check_project_specific(connection):
     return "PASS"
 
 
+# ---- M6: the serving layer, checked from outside after build_serving.py has committed (docs/design.md, section 5).
+# The "core" side of every comparison is recomputed here from the cleaned tables, never read from the serving
+# tables themselves, with the build's rules: Earth approaches with a non-NULL cleaned miss distance, of resolved
+# asteroids (identity_flag = 'ok'); the decade table also needs a label.
+SERVING_COVERED_SHARE_WARN = 0.80   # WARN if fewer than 80% of the asteroids with an orbit row and an Earth approach
+                                    # have >= 3 of them. It is 84.2% on both the 2026-10-17 data and the 2026-12-07
+                                    # data, because the browse pages list the same asteroids. Feed-only asteroids
+                                    # (one approach each, never covered) are left out and reported as INFO: they grow
+                                    # with every feed and would turn this into a WARN that fires on every run.
+FLOAT_TOLERANCE = 1e-9              # relative, for sums of REAL values added up in a different order
+
+CORE_EARTH = """
+    SELECT p.asteroid_key, p.timing_flag, p.miss_distance_km, p.miss_distance_km_flag,
+           p.relative_velocity_km_s, p.epoch_date_close_approach, c.is_potentially_hazardous
+    FROM approach_clean AS p
+    JOIN asteroid_clean AS c ON c.asteroid_key = p.asteroid_key
+    WHERE p.orbiting_body = 'Earth' AND p.miss_distance_km IS NOT NULL AND c.identity_flag = 'ok'
+"""
+
+CORE_DECADE = f"""
+    SELECT CAST(strftime('%Y', epoch_date_close_approach / 1000.0, 'unixepoch') AS INTEGER) / 10 * 10 AS decade,
+           is_potentially_hazardous AS hazardous, timing_flag AS timing,
+           COUNT(*) AS n, SUM(miss_distance_km_flag LIKE 'unusual%') AS n_unusual, TOTAL(miss_distance_km) AS sum_miss,
+           MIN(miss_distance_km) AS min_miss, TOTAL(relative_velocity_km_s) AS sum_velocity,
+           COUNT(relative_velocity_km_s) AS n_velocity
+    FROM ({CORE_EARTH})
+    WHERE is_potentially_hazardous IS NOT NULL
+    GROUP BY decade, hazardous, timing
+"""
+
+# Each entry: (what is compared, serving side, core side). Totals must be equal (floats within FLOAT_TOLERANCE).
+SERVING_TOTALS = [
+    ("serving_asteroid rows = resolved asteroids",
+     "SELECT COUNT(*) FROM serving_asteroid",
+     "SELECT COUNT(*) FROM asteroid_clean WHERE identity_flag = 'ok'"),
+    ("SUM(n_earth) = Earth approaches",
+     "SELECT TOTAL(n_earth) FROM serving_asteroid",
+     f"SELECT COUNT(*) FROM ({CORE_EARTH})"),
+    ("SUM(n_earth_past) = past Earth approaches",
+     "SELECT TOTAL(n_earth_past) FROM serving_asteroid",
+     f"SELECT COUNT(*) FROM ({CORE_EARTH}) WHERE timing_flag = 'past'"),
+    ("SUM(n_earth_unusual) = unusual Earth approaches",
+     "SELECT TOTAL(n_earth_unusual) FROM serving_asteroid",
+     f"SELECT COUNT(*) FROM ({CORE_EARTH}) WHERE miss_distance_km_flag LIKE 'unusual%'"),
+    ("SUM(n_approaches) by decade = labelled Earth approaches",
+     "SELECT TOTAL(n_approaches) FROM serving_earth_decade",
+     f"SELECT COUNT(*) FROM ({CORE_EARTH}) WHERE is_potentially_hazardous IS NOT NULL"),
+    ("SUM(sum_miss_km) by decade = total miss distance",
+     "SELECT TOTAL(sum_miss_km) FROM serving_earth_decade",
+     f"SELECT TOTAL(miss_distance_km) FROM ({CORE_EARTH}) WHERE is_potentially_hazardous IS NOT NULL"),
+]
+
+# Each entry: (problem, SQL returning the number of offending rows; 0 means none).
+SERVING_ONCE = [
+    ("resolved asteroids missing from serving_asteroid",
+     """SELECT COUNT(*) FROM asteroid_clean AS c
+        WHERE c.identity_flag = 'ok'
+          AND NOT EXISTS (SELECT 1 FROM serving_asteroid AS s WHERE s.asteroid_key = c.asteroid_key)"""),
+    ("duplicate NASA ids counted a second time (a row for an unresolved id)",
+     """SELECT COUNT(*) FROM serving_asteroid AS s
+        JOIN asteroid_clean AS c ON c.asteroid_key = s.asteroid_key
+        WHERE c.identity_flag <> 'ok'"""),
+    ("source_id on more than one row",
+     """SELECT COUNT(*) FROM (SELECT source_id FROM serving_asteroid GROUP BY source_id HAVING COUNT(*) > 1)"""),
+    ("decade groups missing from serving_earth_decade",
+     f"""SELECT COUNT(*) FROM ({CORE_DECADE}) AS k
+         WHERE NOT EXISTS (SELECT 1 FROM serving_earth_decade AS s
+                           WHERE s.decade = k.decade AND s.hazardous = k.hazardous AND s.timing = k.timing)"""),
+    ("decade groups on more than one row",
+     """SELECT COUNT(*) FROM (SELECT 1 FROM serving_earth_decade
+                              GROUP BY decade, hazardous, timing HAVING COUNT(*) > 1)"""),
+]
+
+SERVING_ORPHANS = [
+    ("serving_asteroid rows without an asteroid_clean row",
+     """SELECT COUNT(*) FROM serving_asteroid AS s
+        WHERE NOT EXISTS (SELECT 1 FROM asteroid_clean AS c WHERE c.asteroid_key = s.asteroid_key)"""),
+    ("serving_asteroid rows without an asteroids row",
+     """SELECT COUNT(*) FROM serving_asteroid AS s
+        WHERE NOT EXISTS (SELECT 1 FROM asteroids AS a WHERE a.asteroid_key = s.asteroid_key)"""),
+    ("serving_asteroid orbit columns without an orbit_clean row",
+     """SELECT COUNT(*) FROM serving_asteroid AS s
+        WHERE s.has_orbit = 1
+          AND NOT EXISTS (SELECT 1 FROM orbit_clean AS o WHERE o.asteroid_key = s.asteroid_key)"""),
+    ("serving_earth_decade groups with no Earth approach behind them",
+     f"""SELECT COUNT(*) FROM serving_earth_decade AS s
+         WHERE NOT EXISTS (SELECT 1 FROM ({CORE_DECADE}) AS k
+                           WHERE k.decade = s.decade AND k.hazardous = s.hazardous AND k.timing = s.timing)"""),
+]
+
+SERVING_PARTS = [
+    ("asteroids whose counts or closest pass differ from their own approaches",
+     f"""WITH k AS (
+             SELECT asteroid_key, COUNT(*) AS n, SUM(timing_flag = 'past') AS n_past,
+                    SUM(miss_distance_km_flag LIKE 'unusual%') AS n_unusual, COUNT(relative_velocity_km_s) AS n_velocity,
+                    MIN(miss_distance_km) AS closest, MAX(miss_distance_km) AS farthest
+             FROM ({CORE_EARTH}) GROUP BY asteroid_key)
+         SELECT COUNT(*) FROM serving_asteroid AS s LEFT JOIN k ON k.asteroid_key = s.asteroid_key
+         WHERE s.n_earth <> COALESCE(k.n, 0) OR s.n_earth_past <> COALESCE(k.n_past, 0)
+            OR s.n_earth_unusual <> COALESCE(k.n_unusual, 0) OR s.n_earth_velocity <> COALESCE(k.n_velocity, 0)
+            OR s.closest_earth_km IS NOT k.closest OR s.farthest_earth_km IS NOT k.farthest"""),
+    ("asteroids where past + predicted <> all, or is_covered breaks the >= 3 rule",
+     """SELECT COUNT(*) FROM serving_asteroid
+        WHERE n_earth_past + n_earth_predicted <> n_earth
+           OR n_earth_unusual > n_earth OR n_earth_velocity > n_earth
+           OR is_covered <> (n_earth >= :min_approaches)"""),
+    ("decade groups whose stored parts differ from their approaches",
+     f"""SELECT COUNT(*) FROM serving_earth_decade AS s
+         JOIN ({CORE_DECADE}) AS k ON k.decade = s.decade AND k.hazardous = s.hazardous AND k.timing = s.timing
+         WHERE s.n_approaches <> k.n OR s.n_unusual <> k.n_unusual OR s.n_velocity <> k.n_velocity
+            OR s.min_miss_km <> k.min_miss
+            OR ABS(s.sum_miss_km - k.sum_miss) > :tol * MAX(1.0, ABS(k.sum_miss))
+            OR ABS(s.sum_velocity_km_s - k.sum_velocity) > :tol * MAX(1.0, ABS(k.sum_velocity))"""),
+]
+
+
+def serving_present(connection):
+    """STOP if build_serving.py never committed its tables, or they are empty while the core is not."""
+    names = {row[0] for row in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('serving_asteroid', 'serving_earth_decade')")}
+    missing = sorted({"serving_asteroid", "serving_earth_decade"} - names)
+    if missing:
+        print_result("STOP", "Serving tables present", "missing: " + ", ".join(missing))
+        return "STOP"
+    rows = connection.execute("SELECT (SELECT COUNT(*) FROM serving_asteroid), "
+                              "(SELECT COUNT(*) FROM serving_earth_decade)").fetchone()
+    core = connection.execute("SELECT COUNT(*) FROM asteroid_clean WHERE identity_flag = 'ok'").fetchone()[0]
+    if core and 0 in rows:
+        print_result("STOP", "Serving tables present",
+                     f"serving_asteroid {rows[0]:,} rows, serving_earth_decade {rows[1]:,} rows, core {core:,}")
+        return "STOP"
+    print_result("PASS", "Serving tables present",
+                 f"serving_asteroid {rows[0]:,} rows, serving_earth_decade {rows[1]:,} rows")
+    return "PASS"
+
+
+def close_enough(a, b):
+    return abs(a - b) <= FLOAT_TOLERANCE * max(1.0, abs(b))
+
+
+def check_serving_reconciliation(connection):
+    problems = []
+    for name, serving_sql, core_sql in SERVING_TOTALS:
+        got = connection.execute(serving_sql).fetchone()[0] or 0
+        expected = connection.execute(core_sql).fetchone()[0] or 0
+        ok = close_enough(got, expected)
+        print(f"  {'ok' if ok else 'MISMATCH'}: {name}: {got:,.0f} vs core {expected:,.0f}")
+        if not ok:
+            problems.append(f"{name} ({got:,.0f} vs {expected:,.0f})")
+    if problems:
+        print_result("STOP", "Serving reconciliation", "; ".join(problems))
+        return "STOP"
+    print_result("PASS", "Serving reconciliation", f"{len(SERVING_TOTALS)} totals equal the core tables")
+    return "PASS"
+
+
+def count_problems(connection, name, checks, params=None):
+    problems = []
+    for problem, sql in checks:
+        n = connection.execute(sql, params or {}).fetchone()[0] or 0
+        print(f"  {problem}: {n:,}")
+        if n:
+            problems.append(f"{n:,} {problem}")
+    if problems:
+        print_result("STOP", name, "; ".join(problems))
+        return "STOP"
+    print_result("PASS", name, f"0 rows in each of {len(checks)} checks")
+    return "PASS"
+
+
+def check_serving_coverage(connection):
+    """Coverage is a column in the serving layer, never a filter; this WARN watches it does not collapse."""
+    with_orbit, covered, feed_only, decades = connection.execute("""
+        SELECT SUM(has_orbit = 1 AND n_earth > 0), SUM(has_orbit = 1 AND is_covered = 1),
+               SUM(has_orbit = 0 AND n_earth > 0),
+               (SELECT COUNT(DISTINCT decade) FROM serving_earth_decade WHERE is_complete_decade = 1)
+        FROM serving_asteroid
+    """).fetchone()
+    with_orbit, covered, feed_only = with_orbit or 0, covered or 0, feed_only or 0
+    share = covered / with_orbit if with_orbit else 0.0
+    expected_decades = (LAST_FULL_DECADE - FIRST_FULL_DECADE) // 10 + 1
+    detail = (f"{covered:,} of {with_orbit:,} asteroids with an orbit and an Earth approach have >= "
+              f"{MIN_EARTH_APPROACHES} ({share:.1%}, WARN below {SERVING_COVERED_SHARE_WARN:.0%}); "
+              f"complete decades {decades} of {expected_decades}")
+    print(f"  feed-only asteroids with one Earth approach, not judged: {feed_only:,}")
+    if share < SERVING_COVERED_SHARE_WARN or decades < expected_decades:
+        print_result("WARN", "Serving coverage", detail)
+        return "WARN"
+    print_result("PASS", "Serving coverage", detail)
+    return "PASS"
+
+
+def check_serving(connection):
+    """All serving checks. If the tables are not there, the rest cannot run: one STOP is enough."""
+    present = serving_present(connection)
+    if present == "STOP":
+        return [present]
+    params = {"min_approaches": MIN_EARTH_APPROACHES, "tol": FLOAT_TOLERANCE}
+    return [
+        present,
+        check_serving_reconciliation(connection),
+        count_problems(connection, "Serving exactly once", SERVING_ONCE),
+        count_problems(connection, "Serving orphans", SERVING_ORPHANS),
+        count_problems(connection, "Serving additive parts", SERVING_PARTS, params),
+        check_serving_coverage(connection),
+    ]
+
+
 def run_validation(db_path, run_time=None):
     run_time = run_time or run_time_from_args([])
     print("\n" + "=" * 60)
@@ -374,6 +584,8 @@ def run_validation(db_path, run_time=None):
             check_project_specific(connection),
             report_coverage(connection),
         ]
+        print("  -- serving layer (M6) --")
+        results += check_serving(connection)
     results.append(check_volume(run_time))
 
     print("\n" + "-" * 60)
@@ -395,82 +607,90 @@ def run_validation(db_path, run_time=None):
     return code
 
 
+# One drill per STOP check: (STOP check that must fire, what is broken, SQL run on a temporary copy).
+# A drill passes only if validate.py exits 1 AND the named check is among the STOPs; the other STOPs that fire
+# with it are printed too. The real database is never touched.
+SELF_TESTS = [
+    ("Row count equality", "one asteroid_clean row deleted",
+     "DELETE FROM asteroid_clean WHERE asteroid_key = (SELECT MIN(asteroid_key) FROM asteroid_clean);"),
+    ("Impossible values", "one eccentricity set to 1.5",
+     """PRAGMA ignore_check_constraints = ON;
+        UPDATE orbit_clean SET eccentricity = 1.5 WHERE orbit_key = (SELECT MIN(orbit_key) FROM orbit_clean);"""),
+    ("Foreign key integrity", "resolved_asteroid_key pointing to an asteroid that does not exist",
+     """PRAGMA foreign_keys = OFF;
+        UPDATE asteroid_clean SET resolved_asteroid_key = 999999999
+        WHERE asteroid_key = (SELECT MIN(asteroid_key) FROM asteroid_clean);"""),
+    ("Freshness", "every raw row deleted (no data at all)",
+     """PRAGMA foreign_keys = OFF;
+        DELETE FROM approaches; DELETE FROM orbits; DELETE FROM asteroids;"""),
+    ("Serving tables present", "serving_earth_decade dropped (the build never committed it)",
+     "DROP TABLE serving_earth_decade;"),
+    ("Serving reconciliation", "one asteroid's n_earth and n_earth_predicted raised by 1",
+     """UPDATE serving_asteroid SET n_earth = n_earth + 1, n_earth_predicted = n_earth_predicted + 1
+        WHERE asteroid_key = (SELECT MIN(asteroid_key) FROM serving_asteroid);"""),
+    ("Serving exactly once", "a resolved duplicate NASA id given its own serving row (counted twice)",
+     """CREATE TEMP TABLE twin AS
+            SELECT * FROM serving_asteroid WHERE asteroid_key = (
+                SELECT resolved_asteroid_key FROM asteroid_clean
+                WHERE identity_flag = 'duplicate_id_resolved' ORDER BY asteroid_key LIMIT 1);
+        UPDATE twin SET asteroid_key = (SELECT asteroid_key FROM asteroid_clean
+                                        WHERE identity_flag = 'duplicate_id_resolved'
+                                        ORDER BY asteroid_key LIMIT 1);
+        INSERT INTO serving_asteroid SELECT * FROM twin;"""),
+    ("Serving orphans", "a serving_asteroid row for an asteroid key that is in no core table",
+     """PRAGMA foreign_keys = OFF;
+        CREATE TEMP TABLE ghost AS SELECT * FROM serving_asteroid
+            WHERE asteroid_key = (SELECT MIN(asteroid_key) FROM serving_asteroid);
+        UPDATE ghost SET asteroid_key = 999999999, source_id = 'ghost';
+        INSERT INTO serving_asteroid SELECT * FROM ghost;"""),
+    ("Serving additive parts", "one approach moved between two decade groups (every total still equal)",
+     """UPDATE serving_earth_decade SET n_approaches = n_approaches + 1
+        WHERE rowid = (SELECT MIN(rowid) FROM serving_earth_decade);
+        UPDATE serving_earth_decade SET n_approaches = n_approaches - 1
+        WHERE rowid = (SELECT MAX(rowid) FROM serving_earth_decade WHERE n_approaches > 1);"""),
+]
+STOP_LINE = re.compile(r"^\[STOP\] ([^:]+):", re.MULTILINE)
+
+
+def validate_quietly(db_path):
+    """run_validation() with its report captured: (exit code, names of the checks that raised STOP)."""
+    buffer = io.StringIO()
+    with redirect_stdout(buffer):
+        code = run_validation(db_path)
+    return code, STOP_LINE.findall(buffer.getvalue())
+
+
 def run_self_test():
-    print("\n" + "=" * 60)
-    print("M3 VALIDATOR STOP SELF-TEST")
     print("=" * 60)
-
-    tests = [
-        (
-            "Row count STOP",
-            """
-            DELETE FROM asteroid_clean
-            WHERE asteroid_key = (
-                SELECT MIN(asteroid_key) FROM asteroid_clean
-            );
-            """,
-        ),
-        (
-            "Impossible value STOP",
-            """
-            PRAGMA ignore_check_constraints = ON;
-
-            UPDATE orbit_clean
-            SET eccentricity = 1.5
-            WHERE orbit_key = (
-                SELECT MIN(orbit_key) FROM orbit_clean
-            );
-            """,
-        ),
-        (
-            "Foreign key STOP",
-            """
-            PRAGMA foreign_keys = OFF;
-
-            UPDATE asteroid_clean
-            SET resolved_asteroid_key = 999999999
-            WHERE asteroid_key = (
-                SELECT MIN(asteroid_key) FROM asteroid_clean
-            );
-            """,
-        ),
-    ]
-
+    print(f"VALIDATOR STOP SELF-TEST (M3 + M5 + M6) · source {DB_PATH.name}")
+    print("=" * 60)
     passed = 0
-
     with tempfile.TemporaryDirectory() as temp_dir:
-        for index, (name, mutation) in enumerate(tests, start=1):
+        baseline = Path(temp_dir) / "baseline.db"
+        shutil.copy2(DB_PATH, baseline)
+        code, stops = validate_quietly(baseline)
+        print(f"\nBaseline, unchanged copy: exit {code}, STOP checks: {', '.join(stops) or 'none'}")
+        if code != 0:
+            print("SELF-TEST ABORTED: the unchanged database already raises a STOP")
+            return 1
+
+        for index, (check, broken, mutation) in enumerate(SELF_TESTS, start=1):
             temp_db = Path(temp_dir) / f"broken_test_{index}.db"
             shutil.copy2(DB_PATH, temp_db)
-
-            # Close the mutation connection before validation starts.
-            with closing(connect(temp_db)) as connection:
+            with closing(connect(temp_db)) as connection:  # closed before validation starts (Windows)
                 connection.executescript(mutation)
                 connection.commit()
-
-            print(f"\nTesting: {name}")
-
-            exit_code = run_validation(temp_db)
-
-            if exit_code == 1:
-                print_result(
-                    "PASS",
-                    name,
-                    "Validator correctly detected STOP",
-                )
-                passed += 1
-            else:
-                print_result(
-                    "FAIL",
-                    name,
-                    "Validator did not detect STOP",
-                )
+            code, stops = validate_quietly(temp_db)
+            ok = code == 1 and check in stops
+            passed += ok
+            print(f"\n{index}. {check} — broken: {broken}")
+            print(f"   exit {code}; STOP checks: {', '.join(stops) or 'none'}")
+            print(f"   [{'PASS' if ok else 'FAIL'}] {check} {'raised STOP' if ok else 'did NOT raise STOP'}")
 
     print("\n" + "=" * 60)
-    print(f"SELF-TEST RESULT: {passed}/{len(tests)} passed")
+    print(f"SELF-TEST RESULT: {passed}/{len(SELF_TESTS)} passed")
     print("=" * 60)
-
-    return 0 if passed == len(tests) else 1
+    return 0 if passed == len(SELF_TESTS) else 1
 
 
 if __name__ == "__main__":

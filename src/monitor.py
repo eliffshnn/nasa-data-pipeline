@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 from db import DB_PATH, PROJECT_ROOT, format_run_time, parse_run_time
 from load import retrieved_at_from_name  # the loader's own rule: file name -> retrieved_at
+from run_pipeline import STEPS           # the runner's own step list
 
 LOG_DB = PROJECT_ROOT / "data" / "pipeline_log.db"
 RAW_DIR = PROJECT_ROOT / "data" / "raw"
@@ -29,7 +30,10 @@ MAX_GAP_HOURS = 36              # 24 h interval + 12 h slack (late start, slow i
 GAP_WINDOW_DAYS = 7             # the evidence period the milestone asks for
 COMPLETENESS_DAYS = 7           # one NeoWs feed request covers at most 7 days; every day of the last week must be fetched and loaded
 FRESHNESS_MAX_HOURS = 36        # same as MAX_GAP: the newest retrieved row may be one interval + 12 h old
-FULL_RUN_STEPS = 4              # ingest, load, clean, validate: a --skip-ingest rebuild is not a successful *fetch*
+# A full run has a row for the first step (ingest: a --skip-ingest rebuild is not a successful *fetch*) and for the
+# last step (validate), and every step exit 0. The runner stops at the first failure, so a validate row means every
+# step ran. Taken from the runner, not counted: M6 added build_serving, and a fixed step count broke (4 -> 5).
+FIRST_STEP, LAST_STEP = STEPS[0][0], STEPS[-1][0]
 
 FEED_NAME = re.compile(r"^feed_\d{8}T\d+Z_(\d{4}-\d{2}-\d{2})_to_(\d{4}-\d{2}-\d{2})\.json$")
 
@@ -38,7 +42,7 @@ SELECT MAX(run_time) AS last_success,
        ROUND((julianday(:now) - julianday(MAX(run_time))) * 24, 1) AS hours_ago
 FROM (SELECT run_id, run_time FROM pipeline_run
       GROUP BY run_id
-      HAVING COUNT(*) = :full_run_steps AND MAX(exit_code) = 0
+      HAVING SUM(step = :first_step) = 1 AND SUM(step = :last_step) = 1 AND MAX(exit_code) = 0
          AND julianday(MAX(finished_at)) < julianday(:now, '+1 minute'))
 """
 
@@ -52,7 +56,7 @@ WHERE f.trigger = 'schedule' AND f.exit_code <> 0
   AND NOT EXISTS (
       SELECT 1 FROM pipeline_run s
       GROUP BY s.run_id
-      HAVING COUNT(*) = :full_run_steps AND MAX(s.exit_code) = 0
+      HAVING SUM(s.step = :first_step) = 1 AND SUM(s.step = :last_step) = 1 AND MAX(s.exit_code) = 0
          AND MIN(s.started_at) > f.started_at
          AND julianday(MAX(s.finished_at)) < julianday(:now, '+1 minute'))
 ORDER BY f.started_at DESC
@@ -121,11 +125,11 @@ def report(status, name, detail):
 
 
 def check_last_success(log, now):
-    last, hours = log.execute(LAST_SUCCESS_SQL, {"now": now, "full_run_steps": FULL_RUN_STEPS}).fetchone()
+    last, hours = log.execute(LAST_SUCCESS_SQL, {"now": now, "first_step": FIRST_STEP, "last_step": LAST_STEP}).fetchone()
     if last is None:
         return report("ALARM", "Last success", "no run has ever completed all steps")
     detail = f"last full successful run {last} ({hours} h before {now}; limit {LAST_SUCCESS_MAX_HOURS} h)"
-    failed = log.execute(UNRECOVERED_FAILURE_SQL, {"now": now, "full_run_steps": FULL_RUN_STEPS}).fetchone()
+    failed = log.execute(UNRECOVERED_FAILURE_SQL, {"now": now, "first_step": FIRST_STEP, "last_step": LAST_STEP}).fetchone()
     if failed:
         run_id, run_time, step, code = failed
         return report("ALARM", "Last success", f"scheduled run {run_id} ({run_time}) failed at {step} with exit code "

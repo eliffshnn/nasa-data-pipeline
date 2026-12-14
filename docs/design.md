@@ -6,7 +6,7 @@
 |---|---|
 | 1. Questions · 2. Design | Burak Avşar |
 | 3. History · 4. Physical design | Rana Yalçın |
-| 5. Validation | Kişi 3 |
+| 5. Validation | Elif Şahin |
 | 6. Limitations | Everyone |
 
 Rebuild and measure from the repository root:
@@ -498,7 +498,88 @@ Measured runs/query: 5
 
 ## 5. Validation
 
-> **Kişi 3.** Document serving reconciliation, exactly-once and source-row checks, additive-part checks, coverage warning and each STOP failure drill. The build already performs transactional reconciliation before commit.
+`build_serving.py` reconciles inside its own transaction (section 2), so a build that does not add up is never
+committed. `validate.py` checks the serving tables again **from outside, after the commit**, as the next pipeline
+step: it catches what the build cannot see of itself (a table changed or dropped after the build, a build that
+compared a wrong number with itself) and it is what `--self-test` can break on purpose.
+
+**Every comparison recomputes the core side from the cleaned tables**, with the build's rules (Earth approaches
+with a non-NULL cleaned miss distance, of resolved asteroids; the decade table also needs a label). It never
+compares a serving table with another serving table: the build's own check "decade total = asteroid total" would
+pass if both were wrong the same way. All SQL is fixed text; the two constants it shares with the build
+(`MIN_EARTH_APPROACHES`, the complete-decade range) are imported from `build_serving.py`, not copied.
+
+### The checks
+
+| Check | Level | What it compares | Catches |
+|---|---|---|---|
+| Serving tables present | STOP | both tables exist, and are not empty while the core is not | a build that never committed; the other serving checks are skipped |
+| Serving reconciliation | STOP | 6 totals against the core: rows = resolved asteroids; `SUM` of `n_earth`, `n_earth_past`, `n_earth_unusual`; the decade table's `SUM(n_approaches)` and `SUM(sum_miss_km)` | rows or approaches lost or added |
+| Serving exactly once | STOP | resolved asteroids missing from `serving_asteroid`; a row for a duplicate NASA id that was resolved to another (M3 I-08); a `source_id` on two rows; decade groups missing; a decade group on two rows | the identity rule broken, records dropped or counted twice |
+| Serving orphans | STOP | `serving_asteroid` rows with no `asteroid_clean` row, no `asteroids` row, or orbit columns with no `orbit_clean` row; decade groups with no Earth approach behind them | rows that come from nowhere (stale or hand-made) |
+| Serving additive parts | STOP | **per row**, not per total: each asteroid's `n_earth`, `n_earth_past`, `n_earth_unusual`, `n_earth_velocity`, closest and farthest pass against its own approaches; `past + predicted = all`; `is_covered = (n_earth >= 3)`; each decade group's counts, minimum and sums against its approaches (sums of REAL within a relative 1e-9) | errors that cancel out in a total: one approach moved from one group to another |
+| Serving coverage | WARN | share of asteroids with an orbit row and at least one Earth approach that are covered (≥ 3 approaches); all 30 complete decades (1900–2190) present | a collapse of what the source lists, which would make Q1–Q3 answer on too few asteroids |
+
+**Why the coverage WARN is at 80%, and leaves feed-only asteroids out.** Among asteroids with an orbit row the
+covered share is 84.2% on both the 2026-10-17 data and the 2026-12-07 data (3,473 of 4,124), because the browse
+pages list the same asteroids with their full approach history. Feed-only asteroids (202 on 2026-12-07) have no
+orbit row and exactly one Earth approach each, so they are never covered; counting them would lower the share a
+little with every daily feed until the WARN fired on every run, the same trap as `designation` in M5. They are
+printed as an INFO line instead. A drop of four points below today's value means the source lost approach history,
+not that a few asteroids were added.
+
+Output on the 2026-12-07 data (after a full `--skip-ingest` run; run time 2026-12-14T14:55Z; whole report in
+`m6_validation.txt`):
+
+```text
+[PASS] Serving tables present: serving_asteroid 5,202 rows, serving_earth_decade 65 rows
+  ok: serving_asteroid rows = resolved asteroids: 5,202 vs core 5,202
+  ok: SUM(n_earth) = Earth approaches: 106,809 vs core 106,809
+  ok: SUM(n_earth_past) = past Earth approaches: 47,827 vs core 47,827
+  ok: SUM(n_earth_unusual) = unusual Earth approaches: 990 vs core 990
+  ok: SUM(n_approaches) by decade = labelled Earth approaches: 106,809 vs core 106,809
+  ok: SUM(sum_miss_km) by decade = total miss distance: 3,962,563,194,396 vs core 3,962,563,194,396
+[PASS] Serving reconciliation: 6 totals equal the core tables
+[PASS] Serving exactly once: 0 rows in each of 5 checks
+[PASS] Serving orphans: 0 rows in each of 4 checks
+[PASS] Serving additive parts: 0 rows in each of 3 checks
+  feed-only asteroids with one Earth approach, not judged: 202
+[PASS] Serving coverage: 3,473 of 4,124 asteroids with an orbit and an Earth approach have >= 3 (84.2%, WARN below 80%); complete decades 30 of 30
+SUMMARY pass=11 warn=1 stop=0 info=2 status=PASS_WITH_WARNINGS
+```
+
+The one WARN is Freshness (168.7 h): this rebuild used the raw data landed on 2026-12-07, without a new ingest.
+All validation together takes 0.4 s.
+
+### Each STOP made to fail
+
+`python src/validate.py --self-test` copies the database to a temporary file once per drill, breaks one thing in
+the copy, runs the whole validation on it and checks two things: the exit code is 1, **and the named check is one
+of the STOPs** (an exit 1 from some other check would not prove this one works). It first validates an unchanged
+copy, which must raise no STOP. The real database is never written. Every STOP check in `validate.py` has a drill,
+the three from M3, the one from M5 and the five from M6:
+
+| # | STOP check | What the drill breaks | STOPs raised | Result |
+|---:|---|---|---|---|
+| 0 | (baseline) | nothing | none, exit 0 | ✅ |
+| 1 | Row count equality | one `asteroid_clean` row deleted | Row count equality, Serving reconciliation, Serving orphans, Serving additive parts | ✅ |
+| 2 | Impossible values | one eccentricity set to 1.5 | Impossible values | ✅ |
+| 3 | Foreign key integrity | `resolved_asteroid_key` pointing to an asteroid that does not exist | Foreign key integrity | ✅ |
+| 4 | Freshness | every raw row deleted (no data at all) | Row count equality, Foreign key integrity, Freshness, Serving orphans | ✅ |
+| 5 | Serving tables present | `serving_earth_decade` dropped | Serving tables present | ✅ |
+| 6 | Serving reconciliation | one asteroid's `n_earth` and `n_earth_predicted` raised by 1 | Serving reconciliation, Serving additive parts | ✅ |
+| 7 | Serving exactly once | a resolved duplicate NASA id given its own serving row (counted twice) | Serving reconciliation, Serving exactly once, Serving additive parts | ✅ |
+| 8 | Serving orphans | a `serving_asteroid` row for an asteroid key that is in no core table | Foreign key integrity, Serving reconciliation, Serving orphans, Serving additive parts | ✅ |
+| 9 | Serving additive parts | one approach moved between two decade groups: every total still equal | Serving additive parts only | ✅ |
+
+```text
+SELF-TEST RESULT: 9/9 passed
+```
+
+(whole output in `m6_validation_selftest.txt`). Drill 9 is the reason for the per-row check: a change that keeps
+every total equal passes reconciliation and is caught only by comparing each group with its own approaches. Drill 1
+shows the layers catching the same fault from both sides: the core lost a row (Row count equality) and the serving
+table still holds it (Serving orphans).
 
 ## 6. What this design does not handle
 
