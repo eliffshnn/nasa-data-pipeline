@@ -245,43 +245,46 @@ python src/checks.py    *# runs the six checks on a temporary copy (see Checks
 
 
 ```text
-
 nasa-data-pipeline/
-
 ├── README.md
-
 ├── .gitignore
-
 ├── .env.example
-
 ├── requirements.txt
-
 ├── data/
-
-│   └── raw/
-
+│   ├── raw/                     # raw NeoWs responses (not in Git)
+│   ├── asteroids.db             # core, cleaned and serving tables (not in Git)
+│   └── pipeline_log.db          # run log, table pipeline_run (not in Git)
 ├── docs/
-
-│   └── sources.md
-
+│   ├── sources.md
+│   ├── cleaning_report.md       # M3
+│   ├── eda_report.md            # M4
+│   ├── pipeline.md              # M5
+│   └── design.md                # M6
+├── notebooks/
+│   └── m4_eda.ipynb
+├── ops/
+│   ├── crontab.txt              # daily schedule
+│   ├── run_pipeline.sh
+│   ├── monitor.sh
+│   └── drills/
 ├── sql/
-
-│   ├── schema.sql
-
-│   └── queries/
-
+│   ├── schema.sql
+│   ├── serving_schema.sql       # M6
+│   └── queries/                 # incl. serving_q1..q5 (M6)
 └── src/
-
-    ├── ingest.py
-
-    ├── db.py
-
-    ├── load.py
-
-    ├── key_tests.py
-
-    └── checks.py
-
+    ├── ingest.py
+    ├── db.py
+    ├── load.py
+    ├── key_tests.py
+    ├── checks.py
+    ├── clean.py
+    ├── clean_config.py
+    ├── validate.py
+    ├── build_serving.py         # M6
+    ├── measure.py               # M6
+    ├── compare_snapshots.py     # M6
+    ├── run_pipeline.py          # M5
+    └── monitor.py               # M5
 ```
 
 
@@ -291,36 +294,28 @@ nasa-data-pipeline/
 
 
 | Path | Description |
-
 |---|---|
-
 | `README.md` | Project overview, data model, and instructions |
-
 | `.gitignore` | Specifies files and directories Git should ignore |
-
 | `.env.example` | Documents the required environment variables |
-
 | `requirements.txt` | Lists the required Python dependencies |
-
 | `data/raw/` | Stores raw data retrieved during ingestion |
-
 | `data/asteroids.db` | Generated SQLite database; not committed to Git |
-
 | `src/ingest.py` | Retrieves raw data from NASA NeoWs |
-
 | `src/db.py` | Provides the shared `connect()` function and database initialization |
-
 | `src/load.py` | Loads and validates raw data in the database |
-
 | `src/key_tests.py` | Tests the key assumptions of the schema on the raw data |
-
 | `src/checks.py` | Runs database integrity and loading checks |
-
 | `sql/schema.sql` | Defines database tables, constraints, and indexes |
-
 | `sql/queries/` | Stores analytical SQL queries |
-
 | `docs/sources.md` | Documents data sources and provenance |
+| `src/clean.py`, `src/clean_config.py` | Build the cleaned tables (M3) |
+| `src/validate.py` | PASS / WARN / STOP checks on the cleaned and serving tables; `--self-test` breaks each STOP on purpose |
+| `src/run_pipeline.py`, `src/monitor.py` | One command for every step; daily health check (M5) |
+| `src/build_serving.py`, `sql/serving_schema.sql` | Build the serving tables from the cleaned tables (M6) |
+| `src/measure.py` | Sizes, query plans and times for docs/design.md, read-only (M6) |
+| `src/compare_snapshots.py` | Compares raw retrievals to find attributes that change (M6) |
+| `ops/` | Cron schedule, wrapper scripts and drills (M5) |
 
 
 
@@ -949,7 +944,8 @@ jupyter nbconvert --to notebook --execute --inplace notebooks/m4_eda.ipynb
 
 ## Pipeline — M5
 
-From M5 onward one command runs every step in order, ingest → load → clean → validate. Each step runs
+From M5 onward one command runs every step in order, ingest → load → clean → validate
+(M6 adds build_serving before validate). Each step runs
 as its own process with a timeout, and all of them share one run time. The runner stops at the first
 step that fails and exits with that step's code. Every step that runs is written to
 `data/pipeline_log.db`.
@@ -969,6 +965,30 @@ python src/monitor.py                                        # PASS / ALARM for 
 | Logs | `data/pipeline_log.db` (table `pipeline_run`), `logs/pipeline.log`, `logs/monitor.log` |
 
 Graph, design decisions, operations, evidence and known risks are in [`docs/pipeline.md`](docs/pipeline.md).
+
+---
+
+## Serving layer — M6
+
+Two serving tables are built from the cleaned tables on every run, after `clean.py` and before `validate.py`,
+inside one transaction (dropped and recreated; on any error the previous tables stay):
+
+| Table | One row per | Answers |
+|---|---|---|
+| `serving_asteroid` | resolved asteroid (duplicate NASA ids counted once) | Q1, Q2, Q3, Q5 |
+| `serving_earth_decade` | decade of the approach, hazard label and timing (past / predicted) | Q4 |
+
+```bash
+python src/run_pipeline.py --skip-ingest     # load -> clean -> build_serving -> validate, from data/raw
+python src/build_serving.py                  # the serving step alone
+python src/validate.py                       # all checks, incl. 6 on the serving tables; exit 1 on any STOP
+python src/validate.py --self-test           # breaks each of the 9 STOP checks on a copy; must be 9/9
+python src/measure.py                        # sizes, plans and times quoted in docs/design.md (read-only)
+sqlite3 data/asteroids.db < sql/queries/serving_q1_gap.sql
+```
+
+Questions, grain, design, history, physical design and validation: [`docs/design.md`](docs/design.md).
+Saved outputs: `m6_validation.txt`, `m6_validation_selftest.txt`.
 
 ---
 
@@ -1006,3 +1026,5 @@ The database contains 5,033 asteroids, 5,000 orbits, 150,936 close-approach reco
 **M3 — cleaned layer and quality report complete.** `src/clean.py` builds `asteroid_clean`, `orbit_clean` and `approach_clean` from the M2 tables (idempotent, atomic, M2 tables unchanged); `src/validate.py` reports 4 PASS, 2 WARN, 0 STOP, and each STOP check was made to fail once (3/3). See [`docs/cleaning_report.md`](docs/cleaning_report.md).
 
 **M4 — exploratory analysis complete.** See [`docs/eda_report.md`](docs/eda_report.md) and [`notebooks/m4_eda.ipynb`](notebooks/m4_eda.ipynb).
+
+**M5 — pipeline complete (tag `m5`).** One command runs every step, scheduled daily with cron and watched by a monitor. See [`docs/pipeline.md`](docs/pipeline.md).
