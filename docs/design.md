@@ -17,7 +17,7 @@ python src/measure.py
 python src/compare_snapshots.py
 ```
 
-**Version note.** The analytical answers in Sections 1–2 are the original 2026-10-17 baseline. Current physical measurements in Section 4 are from the 2026-12-12 build. These are different data snapshots and are labelled separately below.
+**Version note.** The analytical answers in Sections 1–2 are the original 2026-10-17 baseline. Current physical measurements in Section 4 are from the 2026-12-14 build. These are different data snapshots and are labelled separately below.
 
 ---
 

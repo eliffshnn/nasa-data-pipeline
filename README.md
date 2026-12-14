@@ -1028,3 +1028,5 @@ The database contains 5,033 asteroids, 5,000 orbits, 150,936 close-approach reco
 **M4 — exploratory analysis complete.** See [`docs/eda_report.md`](docs/eda_report.md) and [`notebooks/m4_eda.ipynb`](notebooks/m4_eda.ipynb).
 
 **M5 — pipeline complete (tag `m5`).** One command runs every step, scheduled daily with cron and watched by a monitor. See [`docs/pipeline.md`](docs/pipeline.md).
+
+**M6 — serving layer complete.** The serving tables are built by the pipeline. The design, history decisions, physical measurements and validation results are documented in [`docs/design.md`](docs/design.md).
