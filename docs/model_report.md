@@ -1,0 +1,172 @@
+# Model Report — NASA Near-Earth Asteroid Hazard Label
+
+**Milestone:** M7 · **Team:** Burak Avşar · Rana Yalçın · Elif Şahin
+
+| Section | Owner |
+|---|---|
+| 1–3 (problem, training table, leakage audit) | Person 1 (table), Elif Şahin (report) |
+| 4–6, 8 (evaluation design, models, diagnosis, results) | Person 2 (model), Elif Şahin (report) |
+| 7, 9–11 (ceiling, uncertainty, model card, what would change the answer) | Elif Şahin |
+
+> **Status (2026-12-17): draft.** Sections 1, 3 (in part), 7 and 11 are written from the data. Blocks marked
+> **PENDING** wait for `src/build_training.py` (Person 1) and `src/train_model.py` (Person 2). Every number here
+> is from the 2026-12-07 data (`serving_asteroid` after a `--skip-ingest` run on 2026-12-14).
+
+---
+
+## 1. Problem Card
+
+| | |
+|---|---|
+| **Question** | From an asteroid's orbit shape and its listed Earth approaches, can we tell whether NASA labels it *potentially hazardous*, without the two numbers that define the label? |
+| **Target** | `hazardous` (NASA's `is_potentially_hazardous_asteroid`, cleaned in M3), 1 = potentially hazardous |
+| **Unit** | one resolved asteroid (a row of `serving_asteroid`; duplicate NASA ids counted once, M3 I-08) |
+| **Prediction time** | **PENDING, to agree with Person 1.** Proposal: the moment the asteroid's record is retrieved (`retrieved_at` of the run), using only what that record and the approaches listed up to that run say. |
+| **Population** | asteroids with a label, an orbit row and at least 3 listed Earth approaches (M4 coverage rule; `sql/queries/serving_q5_training.sql`): **3,473** |
+| **Base rate** | **977 hazardous of 3,473 = 28.1%** |
+| **Who would use it, for what** | a triage score: which newly listed asteroids look like the hazardous ones before their size and MOID are well measured. Not a replacement for NASA's label. |
+
+**Why the label inputs are excluded.** NASA's rule is: hazardous if absolute magnitude H ≤ 22.0 (diameter about
+140 m or more) **and** MOID ≤ 0.05 AU. With H and MOID as features a model would learn the rule, not anything about
+orbits (section 7: the rule alone gets F1 0.993). So H, MOID and the estimated diameter (computed from H) are never
+features; M4 and M6 set this already.
+
+---
+
+## 2. Training Table
+
+> **PENDING (Person 1, `src/build_training.py`).** Table name, grain (one row per asteroid), row count, feature
+> list with source table and time of each, the transaction (drop, recreate, insert, commit), the STOP checks
+> (valid target, feature time, repeated asteroid) and the STOP drill with its message and exit code.
+
+---
+
+## 3. Leakage Audit
+
+A feature leaks if it is not known at prediction time, or if it carries the label's own definition. The checks
+below are on the 3,473 modellable asteroids; the final verdict per feature follows Person 1's list.
+
+| Candidate | Source | Known at prediction time? | Relation to the label | Verdict |
+|---|---|---|---|---|
+| `absolute_magnitude_h` | `asteroid_clean` | yes | **defines** the label (H ≤ 22) | **excluded** |
+| `moid_au` | `orbit_clean` | yes | **defines** the label (MOID ≤ 0.05 AU): 66.5% hazardous at ≤ 0.05 AU, **0.0%** above | **excluded** |
+| estimated diameter | raw only | yes | computed from H | **excluded** (not in the serving layer) |
+| `closest_earth_km` | approaches | yes | bounded below by MOID: 60.5% hazardous when ≤ 0.05 AU, 10.1% above | **exclude**: a MOID proxy. `serving_q5_training.sql` already returns it as a check column only |
+| `closest_earth_ok_km`, `closest_earth_past_km` | approaches | yes | same as above | **exclude** |
+| `listing_limit_au` | derived from the farthest listed pass | yes | 39.7% hazardous on the 0.2 AU list, 18.8% on the 0.5 AU list | **to decide**: NASA's cut-off is undocumented (M3 I-13); if it follows MOID or size it is a proxy |
+| `n_earth`, `n_earth_past` | approaches | only up to the run: future passes are predictions | asteroids passing closer are listed more often | **to decide**; `n_earth_predicted` is NASA's own forecast |
+| `eccentricity`, `inclination_deg`, `semi_major_axis_au`, `perihelion_au`, `orbit_class` | `orbit_clean` | yes | orbit shape; MOID also needs the node and the argument of perihelion, which are not in the table, so MOID cannot be rebuilt from these | **keep** |
+| mean Earth velocity | approaches | yes | orbit geometry | **keep** |
+
+**Where statistics are fitted.** **PENDING (Person 2).** Every imputer, scaler or encoder must sit inside the
+scikit-learn `Pipeline`, so it is fitted on the training folds only, never on the test set.
+
+---
+
+## 4. Baselines and Evaluation Design
+
+> **PENDING (Person 2).** The two baselines (at least a constant / base-rate model and one simple model), the
+> train/test split and why it fits the prediction time, the grouped cross-validation used for tuning, and the
+> one-time use of the test set.
+
+**Metrics.** With a 28.1% base rate, accuracy is misleading (always "not hazardous" scores 71.9%). The report
+uses precision, recall and F1 for the positive class, and PR-AUC (average precision). A model with no information
+has PR-AUC equal to the base rate, **0.281**.
+
+---
+
+## 5. Models and Tuning
+
+> **PENDING (Person 2).** Model, preprocessing pipeline, the settings searched, how they were chosen (on the
+> training data only) and the chosen values.
+
+---
+
+## 6. Diagnosis
+
+> **PENDING (Person 2).** Train error vs test error (over- or under-fitting), errors by orbit class, the
+> threshold.
+
+---
+
+## 7. Ceiling
+
+How good can any model be with these features? The label is a fixed rule on two numbers the model may not use,
+so the best possible scores without them can be measured directly. Each line is a perfect rule that knows only
+what is in its name, on the 3,473 asteroids:
+
+| A perfect rule that knows | Precision | Recall | F1 | Errors |
+|---|---:|---:|---:|---|
+| H and MOID (NASA's rule) | 1.000 | 0.987 | **0.993** | 13 hazardous that break the rule (`label_rule_mismatch`, M3) |
+| MOID only | 0.665 | 1.000 | **0.799** | 492 asteroids that pass close but are small (H > 22) |
+| H only | 0.342 | 0.987 | 0.508 | 1,853 large asteroids whose orbit never comes within 0.05 AU |
+| nothing (constant at the base rate) | — | — | PR-AUC 0.281 | |
+
+**What this means for M7.** Our features describe the orbit's shape, not its size, so they can at best stand in
+for MOID; even a perfect stand-in would stop near **F1 0.80**, because about a third of the close-passing
+asteroids are non-hazardous only for being small. A model that comes close to 0.80 has learned most of what orbit
+shape can say; a model that goes clearly above it is a sign of leakage (a size or MOID proxy) and must be checked.
+
+**Rare event or not.** The task brief treats hazard as a rare event. Here it is not: 28.1% of the population, with
+**977 independent positive asteroids** (each asteroid is one row). The positive count is large enough for stable
+precision and recall; the uncertainty in section 9 is about resampling asteroids, not about a handful of events.
+
+```sql
+-- the "MOID only" line; replace the condition for the others
+SELECT SUM(moid_au <= 0.05 AND hazardous) AS tp, SUM(moid_au <= 0.05 AND NOT hazardous) AS fp,
+       SUM(moid_au > 0.05 AND hazardous) AS fn
+FROM serving_asteroid WHERE has_orbit = 1 AND is_covered = 1 AND hazardous IS NOT NULL;
+```
+
+---
+
+## 8. Results
+
+> **PENDING (Person 2).** Test-set metrics of both baselines and the model, side by side, measured once.
+
+---
+
+## 9. Uncertainty
+
+`src/uncertainty.py` runs a **paired bootstrap** on the test set: it draws the test asteroids with replacement
+2,000 times (seed 7), scores the model and the best baseline on **the same** draw, and reports the 95% percentile
+interval of the difference for PR-AUC, F1, precision and recall, with the share of draws in which the model is not
+better. The independent unit is the asteroid: the training table has one row per resolved asteroid, and the script
+stops if an `asteroid_key` repeats.
+
+```bash
+python src/uncertainty.py --predictions models/<name>_test_predictions.csv --model <name> --baseline <best_baseline> \
+                          --out models/<name>_uncertainty.json
+python src/uncertainty.py --self-test     # equal models: interval contains 0; informative vs constant: above 0
+```
+
+> **PENDING (Person 2's test predictions).** The interval and its reading.
+
+---
+
+## 10. Model Card
+
+> **PENDING.** `models/<name>.json`: target, unit, prediction time, `built_from_run_id`, training and test sizes
+> and dates, features, settings and how they were chosen, baseline and model metrics, the bootstrap interval.
+
+---
+
+## 11. What Would Change the Answer
+
+- **A size measurement that is not H.** The ceiling (section 7) is set by size. Any feature carrying size, such as
+  an albedo or radar diameter, would raise it, and would need the same leakage check as H.
+- **The two missing orbit angles.** With the longitude of the ascending node and the argument of perihelion MOID
+  can be computed from the orbit; the model would then be relearning the rule. Adding them is a leakage decision,
+  not a feature improvement.
+- **A different population.** The 3,473 asteroids are NASA's first 250 browse pages plus covered feed asteroids,
+  not all near-Earth asteroids (M4, design.md section 6). Small, faint asteroids are under-represented, and they
+  are the ones that are non-hazardous for being small, so the base rate and the precision would change on a full
+  catalogue.
+- **The coverage rule.** Only asteroids with at least 3 listed Earth approaches are modelled. Lowering it to 1 adds
+  651 asteroids with an orbit and only 1 or 2 listed passes, of which 43 (6.6%) are hazardous: the base rate would
+  fall from 28.1% to 24.7% (1,020 of 4,124), and these are exactly the asteroids the approach features say least about.
+  (Feed-only asteroids stay out either way: they have no orbit row.)
+- **Label revisions.** All attributes are type 1 (design.md section 3): if NASA revises an orbit or H, the
+  label can change. Between 2026-11-29 and 12-07, 280 orbits and 13 MOIDs changed, no label did.
+- **The 13 rule mismatches.** NASA's label disagrees with its own rule for 13 asteroids; they cap even a perfect
+  rule at recall 0.987, and they are worth a look in the error analysis.

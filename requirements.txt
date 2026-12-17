@@ -5,3 +5,5 @@ matplotlib
 ipykernel
 numpy
 nbconvert
+scikit-learn
+joblib
