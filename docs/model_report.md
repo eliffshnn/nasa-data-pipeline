@@ -8,7 +8,7 @@
 | 4–6, 8 (evaluation design, models, diagnosis, results) | Person 2 (model), Elif Şahin (report) |
 | 7, 9–11 (ceiling, uncertainty, model card, what would change the answer) | Elif Şahin |
 
-> **Status (2026-12-17): draft.** Sections 1, 3 (in part), 7 and 11 are written from the data. Blocks marked
+> **Status (2026-12-19): draft.** Sections 1, 3, 7 and 11 are written (3 and 11 read `train_model.py` from PR #14). Blocks marked
 > **PENDING** wait for `src/build_training.py` (Person 1) and `src/train_model.py` (Person 2). Every number here
 > is from the 2026-12-07 data (`serving_asteroid` after a `--skip-ingest` run on 2026-12-14).
 
@@ -58,8 +58,28 @@ below are on the 3,473 modellable asteroids; the final verdict per feature follo
 | `eccentricity`, `inclination_deg`, `semi_major_axis_au`, `perihelion_au`, `orbit_class` | `orbit_clean` | yes | orbit shape; MOID also needs the node and the argument of perihelion, which are not in the table, so MOID cannot be rebuilt from these | **keep** |
 | mean Earth velocity | approaches | yes | orbit geometry | **keep** |
 
-**Where statistics are fitted.** **PENDING (Person 2).** Every imputer, scaler or encoder must sit inside the
-scikit-learn `Pipeline`, so it is fitted on the training folds only, never on the test set.
+**Where statistics are fitted.** Read from `src/train_model.py` as it stands in PR #14 (2026-12-19); to be checked
+again when the model reads Person 1's training table.
+
+| Statistic | Fitted on | How it is kept off the test set |
+|---|---|---|
+| Train/test split | — | made first, before anything is fitted: `train_test_split`, 20% test, stratified on the label, seed 42 |
+| Median imputation (+ missing indicators), standard scaling | training folds | inside the scikit-learn `Pipeline` (`ColumnTransformer`), so `GridSearchCV` refits them in every fold and the final fit sees the training partition only |
+| Most-frequent imputation, one-hot encoding of `orbit_class` | training folds | same `Pipeline`; `handle_unknown="ignore"` for a class absent from training |
+| Regularisation `C`, `class_weight` | training partition | 5-fold stratified CV, scored by average precision |
+| Decision threshold (0.19 in the trial run) | training partition | the F1-maximising threshold on out-of-fold training predictions (`cross_val_predict`) |
+| Baselines (`DummyClassifier`) | training partition | fitted on the training rows, scored on the test rows |
+
+No statistic is computed on the test set. Two points to keep in mind:
+
+- **The same folds choose `C` and the threshold.** That makes the cross-validated scores a little optimistic; it
+  does not touch the test set, so the test scores are not affected.
+- **The test set is scored on every pipeline run.** `train_model.py` is the last step of the daily run (PR #14),
+  with the same split seed. That is fine as monitoring, but the model's settings must not be changed after looking
+  at those test scores; otherwise the test set is no longer used once.
+
+In the trial run no imputer had anything to do: the orbit columns are 0% NULL for asteroids with an orbit row
+(`validate.py`, M3).
 
 ---
 
@@ -170,3 +190,29 @@ python src/uncertainty.py --self-test     # equal models: interval contains 0; i
   label can change. Between 2026-11-29 and 12-07, 280 orbits and 13 MOIDs changed, no label did.
 - **The 13 rule mismatches.** NASA's label disagrees with its own rule for 13 asteroids; they cap even a perfect
   rule at recall 0.987, and they are worth a look in the error analysis.
+
+### When not to trust the model
+
+The numbers in brackets are from a trial run of `train_model.py` (PR #14) on the 2026-12-07 data and will be
+replaced by the final run.
+
+- **When H and MOID are known.** Then NASA's rule answers the question exactly (F1 0.993, section 7). The model is
+  for asteroids whose size and MOID are not yet well measured, never a substitute for the rule.
+- **As an impact forecast.** "Potentially hazardous" is a screening label for close-passing, large asteroids. It
+  says nothing about the probability of an impact, and neither does the model.
+- **As a statement about size.** The features carry no size information: close-passing small asteroids are exactly the
+  ones they cannot tell apart from hazardous ones (section 7). A high score must not be read as "large". (Section 6
+  will check how many of the model's false alarms are small, H > 22.)
+- **A single flag as a decision.** The threshold is chosen for F1 on the training data and sits low (0.19): almost
+  every hazardous asteroid is flagged (recall 0.96), but most flagged asteroids are not hazardous (precision 0.38).
+  It is a triage list to check, not a verdict.
+- **Outside the training population.** Asteroids with fewer than 3 listed Earth approaches, without an orbit row
+  (feed-only), or from an orbit class with almost no examples: the Atira class (`IEO`) has 5 asteroids, 2 of them
+  hazardous, so a score for an Atira asteroid rests on almost nothing.
+- **On another catalogue.** The probabilities reflect this sample's 28.1% base rate. On a full near-Earth catalogue,
+  with many more small asteroids, the base rate is lower and the same score means a lower chance; the model would
+  have to be recalibrated, and section 7's ceiling measured again.
+- **After the orbits are revised.** Attributes are type 1: a new orbit solution replaces the old one (280 asteroids in
+  8 days). Scores computed before a revision are not comparable with scores after it.
+- **If a new feature lifts F1 clearly above about 0.80.** That is above what orbit shape can explain (section 7) and
+  points to a size or MOID proxy; check the feature for leakage before believing the gain.
