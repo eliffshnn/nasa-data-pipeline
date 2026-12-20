@@ -4,13 +4,15 @@
 
 | Section | Owner |
 |---|---|
-| 1–3 (problem, training table, leakage audit) | Person 1 (table), Elif Şahin (report) |
-| 4–6, 8 (evaluation design, models, diagnosis, results) | Person 2 (model), Elif Şahin (report) |
+| 1–3 (problem, training table, leakage audit) | Burak Avşar (table), Elif Şahin (report) |
+| 4–6, 8 (evaluation design, models, diagnosis, results) | Rana Yalçın (model), Elif Şahin (report) |
 | 7, 9–11 (ceiling, uncertainty, model card, what would change the answer) | Elif Şahin |
 
-> **Status (2026-12-19): draft.** Sections 1, 3, 7 and 11 are written (3 and 11 read `train_model.py` from PR #14). Blocks marked
-> **PENDING** wait for `src/build_training.py` (Person 1) and `src/train_model.py` (Person 2). Every number here
-> is from the 2026-12-07 data (`serving_asteroid` after a `--skip-ingest` run on 2026-12-14).
+> **Status (2026-12-20): draft.** Sections 1, 2, 3, 7 and 11 are written; 2 and 3 read `build_training.py` (PR #15,
+> merged) and `train_model.py` (PR #14, open). Blocks marked **PENDING** wait for two things: `sql/training_schema.sql`,
+> which `build_training.py` needs and which is not in the repository yet, and the final run of `train_model.py` on
+> `training_asteroid` (in PR #14 it still reads `serving_q5_training.sql`). Every number here is from the 2026-12-07
+> data (`serving_asteroid` after a `--skip-ingest` run on 2026-12-14).
 
 ---
 
@@ -21,7 +23,7 @@
 | **Question** | From an asteroid's orbit shape and its listed Earth approaches, can we tell whether NASA labels it *potentially hazardous*, without the two numbers that define the label? |
 | **Target** | `hazardous` (NASA's `is_potentially_hazardous_asteroid`, cleaned in M3), 1 = potentially hazardous |
 | **Unit** | one resolved asteroid (a row of `serving_asteroid`; duplicate NASA ids counted once, M3 I-08) |
-| **Prediction time** | **PENDING, to agree with Person 1.** Proposal: the moment the asteroid's record is retrieved (`retrieved_at` of the run), using only what that record and the approaches listed up to that run say. |
+| **Prediction time** | **the pipeline's run time** (`--run-time`; `build_training.py`). Every feature is as of that moment: the orbit and label as retrieved by then, and only the Earth approaches that had happened by that date, never NASA's predicted future passes. Each row stores its prediction time and where its features come from, and `validate.py` checks it. |
 | **Population** | asteroids with a label, an orbit row and at least 3 listed Earth approaches (M4 coverage rule; `sql/queries/serving_q5_training.sql`): **3,473** |
 | **Base rate** | **977 hazardous of 3,473 = 28.1%** |
 | **Who would use it, for what** | a triage score: which newly listed asteroids look like the hazardous ones before their size and MOID are well measured. Not a replacement for NASA's label. |
@@ -35,16 +37,53 @@ features; M4 and M6 set this already.
 
 ## 2. Training Table
 
-> **PENDING (Person 1, `src/build_training.py`).** Table name, grain (one row per asteroid), row count, feature
-> list with source table and time of each, the transaction (drop, recreate, insert, commit), the STOP checks
-> (valid target, feature time, repeated asteroid) and the STOP drill with its message and exit code.
+`training_asteroid`, built by `src/build_training.py` (Burak, PR #15) as a pipeline step after `build_serving.py`
+and before `validate.py`. Read from the code on 2026-12-20; the numbers below are the rows the build's own
+reconciliation expects from `serving_asteroid` on the 2026-12-07 data, because the table itself could not be built
+yet (`sql/training_schema.sql` is missing from the repository, see the status note).
+
+**Grain:** one row per modellable resolved asteroid: labelled, with an orbit row, covered (at least 3 listed Earth
+approaches) and with orbit class, eccentricity, inclination and semi-major axis present. **3,473 rows, 977
+hazardous (28.1%)**, the same population as section 1. (Burak reports 3,472 rows and 978 hazardous on his copy of
+the data; the final run will settle the number.)
+
+| Column | Role | Source | As of |
+|---|---|---|---|
+| `hazardous` | target | `serving_asteroid` (cleaned NASA label) | `label_retrieved_at` (from `asteroids`) |
+| `hazardous_flag` | label quality, not a feature | `serving_asteroid` | same |
+| `orbit_class`, `eccentricity`, `inclination_deg`, `semi_major_axis_au`, `perihelion_au` | features | `serving_asteroid` (from `orbit_clean`) | `orbit_determined_at` and `orbit_retrieved_at` (from `orbits`) |
+| `n_earth_past` | feature | Earth approaches in `approach_clean` with `timing_flag = 'past'` | up to `approaches_until` (the prediction date) |
+| `mean_earth_velocity_past_km_s` | feature | same approaches | same; NULL for the 34 asteroids whose listed passes are all in the future |
+| `prediction_time`, `approaches_until`, `last_approach_at` | time stamps, not features | the run time; the newest past approach | — |
+| `asteroid_key`, `source_id` | identifiers, not features | `serving_asteroid` | — |
+
+**Not in the table:** H, MOID and diameter (they define the label), `closest_earth_*` (a MOID proxy),
+`listing_limit_au`, `is_sentry_object`, and every count of NASA's predicted future passes.
+
+**Build.** One transaction: `DROP TABLE`, `CREATE TABLE` from the schema file, one `INSERT … SELECT`, then a
+reconciliation (rows and hazardous rows against `serving_asteroid`) before `COMMIT`. Any error or mismatch rolls
+back and the previous table stays. Same `--run-time` and raw data give the same table.
+
+**STOP checks in `validate.py`** (each one has a drill in `validate.py --self-test`):
+
+| Check | Stops when |
+|---|---|
+| Training table present | `training_asteroid` does not exist |
+| Training target valid | a row is not a valid unit, its target differs from the serving label or is not 0/1, a valid unit is missing, or a class is absent |
+| Training feature time | more than one prediction time or one after the run time; a label or orbit retrieved, or an orbit determined, after the prediction time; an approach after `approaches_until`; `n_earth_past` different from the serving layer's |
+| Training one row per asteroid | an `asteroid_key` or `source_id` on two rows, or a row for a duplicate NASA id |
+
+**Failure drill.** `PIPELINE_DRILL=training_future_approaches python src/run_pipeline.py --skip-ingest` makes the
+build count NASA's predicted future approaches as past; `validate.py`'s "Training feature time" must stop the run.
+
+> **PENDING:** the drill's message and exit code, from a run with the schema file in place.
 
 ---
 
 ## 3. Leakage Audit
 
 A feature leaks if it is not known at prediction time, or if it carries the label's own definition. The checks
-below are on the 3,473 modellable asteroids; the final verdict per feature follows Person 1's list.
+below are on the 3,473 modellable asteroids. "In the table" is `training_asteroid` (section 2).
 
 | Candidate | Source | Known at prediction time? | Relation to the label | Verdict |
 |---|---|---|---|---|
@@ -53,13 +92,15 @@ below are on the 3,473 modellable asteroids; the final verdict per feature follo
 | estimated diameter | raw only | yes | computed from H | **excluded** (not in the serving layer) |
 | `closest_earth_km` | approaches | yes | bounded below by MOID: 60.5% hazardous when ≤ 0.05 AU, 10.1% above | **exclude**: a MOID proxy. `serving_q5_training.sql` already returns it as a check column only |
 | `closest_earth_ok_km`, `closest_earth_past_km` | approaches | yes | same as above | **exclude** |
-| `listing_limit_au` | derived from the farthest listed pass | yes | 39.7% hazardous on the 0.2 AU list, 18.8% on the 0.5 AU list | **to decide**: NASA's cut-off is undocumented (M3 I-13); if it follows MOID or size it is a proxy |
-| `n_earth`, `n_earth_past` | approaches | only up to the run: future passes are predictions | asteroids passing closer are listed more often | **to decide**; `n_earth_predicted` is NASA's own forecast |
-| `eccentricity`, `inclination_deg`, `semi_major_axis_au`, `perihelion_au`, `orbit_class` | `orbit_clean` | yes | orbit shape; MOID also needs the node and the argument of perihelion, which are not in the table, so MOID cannot be rebuilt from these | **keep** |
-| mean Earth velocity | approaches | yes | orbit geometry | **keep** |
+| `listing_limit_au` | derived from the farthest listed pass | yes | 39.7% hazardous on the 0.2 AU list, 18.8% on the 0.5 AU list | **excluded** (not in the table): NASA's cut-off is undocumented (M3 I-13) and may follow MOID or size |
+| `is_sentry_object` | `asteroids` | yes | NASA's impact-monitoring list, itself the output of an orbit and impact analysis; all 35 Sentry asteroids in the population are non-hazardous (0%) vs 28.4% of the others | **excluded** (not in the table): a NASA assessment downstream of the orbit, not an orbit property |
+| `n_earth`, `n_earth_predicted` | approaches | **no**: they count NASA's predicted future passes | asteroids passing closer are listed more often | **excluded** |
+| `n_earth_past` | past approaches only | yes, by construction (`timing_flag = 'past'`, checked by "Training feature time") | same listing effect, past passes only | **in the table**; watch it in the diagnosis, it may carry some MOID signal |
+| `eccentricity`, `inclination_deg`, `semi_major_axis_au`, `perihelion_au`, `orbit_class` | `orbit_clean` | yes | orbit shape; MOID also needs the node and the argument of perihelion, which are not in the table, so MOID cannot be rebuilt from these | **in the table** |
+| `mean_earth_velocity_past_km_s` | past approaches only | yes, by construction | orbit geometry | **in the table** (NULL for 34 asteroids with no past pass, imputed inside the model pipeline) |
 
 **Where statistics are fitted.** Read from `src/train_model.py` as it stands in PR #14 (2026-12-19); to be checked
-again when the model reads Person 1's training table.
+again when the model reads the training table.
 
 | Statistic | Fitted on | How it is kept off the test set |
 |---|---|---|
@@ -85,7 +126,7 @@ In the trial run no imputer had anything to do: the orbit columns are 0% NULL fo
 
 ## 4. Baselines and Evaluation Design
 
-> **PENDING (Person 2).** The two baselines (at least a constant / base-rate model and one simple model), the
+> **PENDING (Rana, PR #14).** The two baselines (at least a constant / base-rate model and one simple model), the
 > train/test split and why it fits the prediction time, the grouped cross-validation used for tuning, and the
 > one-time use of the test set.
 
@@ -97,14 +138,14 @@ has PR-AUC equal to the base rate, **0.281**.
 
 ## 5. Models and Tuning
 
-> **PENDING (Person 2).** Model, preprocessing pipeline, the settings searched, how they were chosen (on the
+> **PENDING (Rana, PR #14).** Model, preprocessing pipeline, the settings searched, how they were chosen (on the
 > training data only) and the chosen values.
 
 ---
 
 ## 6. Diagnosis
 
-> **PENDING (Person 2).** Train error vs test error (over- or under-fitting), errors by orbit class, the
+> **PENDING (Rana, PR #14).** Train error vs test error (over- or under-fitting), errors by orbit class, the
 > threshold.
 
 ---
@@ -142,7 +183,7 @@ FROM serving_asteroid WHERE has_orbit = 1 AND is_covered = 1 AND hazardous IS NO
 
 ## 8. Results
 
-> **PENDING (Person 2).** Test-set metrics of both baselines and the model, side by side, measured once.
+> **PENDING (Rana, PR #14).** Test-set metrics of both baselines and the model, side by side, measured once.
 
 ---
 
@@ -160,7 +201,7 @@ python src/uncertainty.py --predictions models/<name>_test_predictions.csv --mod
 python src/uncertainty.py --self-test     # equal models: interval contains 0; informative vs constant: above 0
 ```
 
-> **PENDING (Person 2's test predictions).** The interval and its reading.
+> **PENDING (Rana's test predictions).** The interval and its reading.
 
 ---
 
