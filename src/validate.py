@@ -567,6 +567,84 @@ def check_serving(connection):
     ]
 
 
+# ---------------------------------------------------------------- M7: training table (build_training.py)
+# The unit build_training.py claims to model: a labelled, orbit-known, covered resolved asteroid of the serving layer.
+TRAINING_UNIT = """
+    SELECT asteroid_key, hazardous FROM serving_asteroid
+    WHERE hazardous IS NOT NULL AND has_orbit = 1 AND is_covered = 1 AND orbit_class IS NOT NULL
+      AND eccentricity IS NOT NULL AND inclination_deg IS NOT NULL AND semi_major_axis_au IS NOT NULL"""
+
+# STOP 1 - valid target: every row is a valid unit with the label NASA gives it, and no valid unit is missing.
+TRAINING_TARGET = [
+    ("rows that are not a valid unit (no label, no orbit, not covered, or not in serving_asteroid)",
+     f"""SELECT COUNT(*) FROM training_asteroid AS t
+         WHERE t.asteroid_key NOT IN (SELECT asteroid_key FROM ({TRAINING_UNIT}))"""),
+    ("rows whose target differs from the serving layer's label",
+     """SELECT COUNT(*) FROM training_asteroid AS t JOIN serving_asteroid AS s ON s.asteroid_key = t.asteroid_key
+        WHERE t.hazardous IS NOT s.hazardous OR t.hazardous NOT IN (0, 1)"""),
+    ("valid units missing from the training table",
+     f"""SELECT COUNT(*) FROM ({TRAINING_UNIT}) AS u
+         WHERE NOT EXISTS (SELECT 1 FROM training_asteroid AS t WHERE t.asteroid_key = u.asteroid_key)"""),
+    ("target classes missing (need both 0 and 1)",
+     "SELECT 2 - COUNT(DISTINCT hazardous) FROM training_asteroid"),
+]
+
+# STOP 2 - feature time: every feature comes from the time the row claims, never after its prediction time.
+# Times are compared with julianday(), never as text. :run_time is the validation clock.
+TRAINING_FEATURE_TIME = [
+    ("rows with more than one prediction time, or a prediction time after the run time",
+     """SELECT COUNT(*) FROM training_asteroid
+        WHERE prediction_time <> (SELECT MIN(prediction_time) FROM training_asteroid)
+           OR julianday(prediction_time) IS NULL
+           OR julianday(prediction_time) > julianday(:run_time)"""),
+    ("label or orbit retrieved after the prediction time",
+     """SELECT COUNT(*) FROM training_asteroid
+        WHERE julianday(label_retrieved_at) > julianday(prediction_time)
+           OR julianday(orbit_retrieved_at) > julianday(prediction_time)"""),
+    ("orbit determined after the prediction time, or not the orbit the row claims",
+     """SELECT COUNT(*) FROM training_asteroid AS t JOIN orbits AS o ON o.asteroid_key = t.asteroid_key
+        WHERE julianday(t.orbit_determined_at) > julianday(t.prediction_time)
+           OR t.orbit_determined_at IS NOT o.orbit_determination_date
+           OR t.orbit_retrieved_at IS NOT o.retrieved_at"""),
+    ("approach features using an approach after approaches_until (a NASA prediction)",
+     """SELECT COUNT(*) FROM training_asteroid
+        WHERE approaches_until <> substr(prediction_time, 1, 10)
+           OR date(last_approach_at) > approaches_until"""),
+    ("n_earth_past not equal to the past approaches of the serving layer",
+     """SELECT COUNT(*) FROM training_asteroid AS t JOIN serving_asteroid AS s ON s.asteroid_key = t.asteroid_key
+        WHERE t.n_earth_past <> s.n_earth_past"""),
+]
+
+# STOP 3 - one row per unit: one row per resolved asteroid, never a second row for the same asteroid.
+TRAINING_ONCE = [
+    ("asteroid_key on more than one row",
+     "SELECT COUNT(*) - COUNT(DISTINCT asteroid_key) FROM training_asteroid"),
+    ("source_id on more than one row",
+     "SELECT COUNT(*) FROM (SELECT source_id FROM training_asteroid GROUP BY source_id HAVING COUNT(*) > 1)"),
+    ("rows for a duplicate NASA id instead of its resolved asteroid",
+     """SELECT COUNT(*) FROM training_asteroid AS t JOIN asteroid_clean AS c ON c.asteroid_key = t.asteroid_key
+        WHERE c.identity_flag <> 'ok'"""),
+]
+
+
+def check_training(connection, run_time):
+    """The three M7 STOP checks. No training table (build_training.py never committed it) is one STOP."""
+    found = connection.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'training_asteroid'").fetchone()[0]
+    if not found:
+        print_result("STOP", "Training table present", "training_asteroid missing: run src/build_training.py")
+        return ["STOP"]
+    rows, positives = connection.execute(
+        "SELECT COUNT(*), TOTAL(hazardous) FROM training_asteroid").fetchone()
+    print(f"  training_asteroid: {rows:,} rows, {positives:,.0f} hazardous")
+    return [
+        count_problems(connection, "Training target valid", TRAINING_TARGET),
+        count_problems(connection, "Training feature time", TRAINING_FEATURE_TIME,
+                       {"run_time": format_run_time(run_time)}),
+        count_problems(connection, "Training one row per asteroid", TRAINING_ONCE),
+    ]
+
+
 def run_validation(db_path, run_time=None):
     run_time = run_time or run_time_from_args([])
     print("\n" + "=" * 60)
@@ -585,7 +663,11 @@ def run_validation(db_path, run_time=None):
             report_coverage(connection),
         ]
         print("  -- serving layer (M6) --")
-        results += check_serving(connection)
+        serving = check_serving(connection)
+        results += serving
+        if "STOP" not in serving[:1]:  # the training table is built from serving_asteroid
+            print("  -- training table (M7) --")
+            results += check_training(connection, run_time)
     results.append(check_volume(run_time))
 
     print("\n" + "-" * 60)
@@ -648,6 +730,19 @@ SELF_TESTS = [
         WHERE rowid = (SELECT MIN(rowid) FROM serving_earth_decade);
         UPDATE serving_earth_decade SET n_approaches = n_approaches - 1
         WHERE rowid = (SELECT MAX(rowid) FROM serving_earth_decade WHERE n_approaches > 1);"""),
+    ("Training target valid", "one training row's target flipped (hazardous 0 <-> 1)",
+     """UPDATE training_asteroid SET hazardous = 1 - hazardous
+        WHERE asteroid_key = (SELECT MIN(asteroid_key) FROM training_asteroid);"""),
+    ("Training feature time", "one orbit determined a day after the prediction time",
+     """UPDATE training_asteroid
+        SET orbit_determined_at = strftime('%Y-%m-%dT%H:%M:%SZ', julianday(prediction_time) + 1)
+        WHERE asteroid_key = (SELECT MIN(asteroid_key) FROM training_asteroid);"""),
+    ("Training one row per asteroid", "the table rebuilt without its keys and one asteroid inserted twice",
+     """CREATE TABLE loose AS SELECT * FROM training_asteroid;
+        DROP TABLE training_asteroid;
+        ALTER TABLE loose RENAME TO training_asteroid;
+        INSERT INTO training_asteroid
+            SELECT * FROM training_asteroid WHERE asteroid_key = (SELECT MIN(asteroid_key) FROM training_asteroid);"""),
 ]
 STOP_LINE = re.compile(r"^\[STOP\] ([^:]+):", re.MULTILINE)
 
@@ -662,7 +757,7 @@ def validate_quietly(db_path):
 
 def run_self_test():
     print("=" * 60)
-    print(f"VALIDATOR STOP SELF-TEST (M3 + M5 + M6) · source {DB_PATH.name}")
+    print(f"VALIDATOR STOP SELF-TEST (M3 + M5 + M6 + M7) · source {DB_PATH.name}")
     print("=" * 60)
     passed = 0
     with tempfile.TemporaryDirectory() as temp_dir:
