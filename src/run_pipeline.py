@@ -1,4 +1,4 @@
-"""One command for the whole pipeline: ingest -> load -> clean -> build_serving -> validate.
+"""One command for the whole pipeline: ingest -> load -> clean -> build_serving -> build_training -> validate.
 
     python src/run_pipeline.py                         # fetch, load, clean, validate (run time = now)
     python src/run_pipeline.py --skip-ingest           # rebuild from landed raw data, no network
@@ -42,7 +42,8 @@ STEPS = [
     ("src/load.py", 600),
     ("src/clean.py", 600),
     ("src/build_serving.py", 300),  # M6: serving layer, after cleaning and before validation (under 1 s today)
-    ("src/validate.py", 300),
+    ("src/build_training.py", 300),  # M7: training table from the serving layer, before validation (under 1 s)
+    ("src/validate.py", 300),        # STOPs on the training table too, so a bad table never reaches training
 ]
 INGEST_STEP = "src/ingest.py"
 
@@ -164,7 +165,7 @@ def run_step(step, timeout, run_time_text):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Run ingest -> load -> clean -> build_serving -> validate.")
+    parser = argparse.ArgumentParser(description="Run ingest -> load -> clean -> build_serving -> build_training -> validate.")
     parser.add_argument("--run-time", help="the pipeline's clock, ISO 8601 UTC, e.g. 2026-11-20T08:10Z (default: now)")
     parser.add_argument("--skip-ingest", action="store_true", help="rebuild from landed raw data, without the network")
     parser.add_argument("--trigger", choices=("schedule", "manual"), default="manual",
