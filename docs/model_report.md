@@ -8,8 +8,8 @@
 | 4–6, 8 (evaluation design, models, diagnosis, results) | Rana Yalçın (model), Elif Şahin (report) |
 | 7, 9–11 (ceiling, uncertainty, model card, what would change the answer) | Elif Şahin |
 
-> **Status (2026-12-20): draft.** Sections 1, 2, 3, 7 and 11 are written; 2 and 3 read `build_training.py` (PR #15,
-> merged) and `train_model.py` (PR #14, open). Blocks marked **PENDING** wait for two things: `sql/training_schema.sql`,
+> **Status (2026-12-20): draft.** Sections 1, 2, 3, 7 and 11 are written; section 2 is Burak's text, and 2 and 3
+> read `build_training.py` (PR #15, merged) and `train_model.py` (PR #14, open). Blocks marked **PENDING** wait for two things: `sql/training_schema.sql`,
 > which `build_training.py` needs and which is not in the repository yet, and the final run of `train_model.py` on
 > `training_asteroid` (in PR #14 it still reads `serving_q5_training.sql`). Every number here is from the 2026-12-07
 > data (`serving_asteroid` after a `--skip-ingest` run on 2026-12-14).
@@ -37,46 +37,97 @@ features; M4 and M6 set this already.
 
 ## 2. Training Table
 
-`training_asteroid`, built by `src/build_training.py` (Burak, PR #15) as a pipeline step after `build_serving.py`
-and before `validate.py`. Read from the code on 2026-12-20; the numbers below are the rows the build's own
-reconciliation expects from `serving_asteroid` on the 2026-12-07 data, because the table itself could not be built
-yet (`sql/training_schema.sql` is missing from the repository, see the status note).
+**Table:** `training_asteroid` in `data/asteroids.db`, schema in `sql/training_schema.sql`, built by
+`src/build_training.py` (Burak, PR #15). The model reads it through `sql/queries/training_q1_model_input.sql`.
 
-**Grain:** one row per modellable resolved asteroid: labelled, with an orbit row, covered (at least 3 listed Earth
-approaches) and with orbit class, eccentricity, inclination and semi-major axis present. **3,473 rows, 977
-hazardous (28.1%)**, the same population as section 1. (Burak reports 3,472 rows and 978 hazardous on his copy of
-the data; the final run will settle the number.)
+> **Note (2026-12-20):** `sql/training_schema.sql`, `sql/queries/training_q1_model_input.sql` and
+> `ops/drills/m7_training_stop_drill.txt` are not in the repository yet. Until they are pushed the table cannot be
+> built from a fresh clone.
 
-| Column | Role | Source | As of |
-|---|---|---|---|
-| `hazardous` | target | `serving_asteroid` (cleaned NASA label) | `label_retrieved_at` (from `asteroids`) |
-| `hazardous_flag` | label quality, not a feature | `serving_asteroid` | same |
-| `orbit_class`, `eccentricity`, `inclination_deg`, `semi_major_axis_au`, `perihelion_au` | features | `serving_asteroid` (from `orbit_clean`) | `orbit_determined_at` and `orbit_retrieved_at` (from `orbits`) |
-| `n_earth_past` | feature | Earth approaches in `approach_clean` with `timing_flag = 'past'` | up to `approaches_until` (the prediction date) |
-| `mean_earth_velocity_past_km_s` | feature | same approaches | same; NULL for the 34 asteroids whose listed passes are all in the future |
-| `prediction_time`, `approaches_until`, `last_approach_at` | time stamps, not features | the run time; the newest past approach | — |
-| `asteroid_key`, `source_id` | identifiers, not features | `serving_asteroid` | — |
+**Grain (in the CREATE TABLE comment):** one row per resolved asteroid that can be modelled: it has a hazard
+label, a known orbit, and at least 3 listed Earth approaches (`serving_asteroid.is_covered = 1`, the M4/M6 rule).
+Duplicate NASA ids are counted once (the resolved asteroid). `asteroid_key` is the primary key and `source_id`
+is unique. One row per asteroid is also the independent unit of the uncertainty analysis (section 9): the
+bootstrap resamples asteroids, never approaches.
 
-**Not in the table:** H, MOID and diameter (they define the label), `closest_earth_*` (a MOID proxy),
-`listing_limit_au`, `is_sentry_object`, and every count of NASA's predicted future passes.
+**Rows (raw data of 17.10.2026, run time 2026-10-18T00:00Z):** 3,472 asteroids, 978 hazardous (28.2%).
+By orbit class: APO 1,995 (814 hazardous), AMO 1,091 (56), ATE 381 (106), IEO 5 (2).
+The other sections use the 2026-12-07 data (3,473 rows, 977 hazardous, 28.1%; APO 1,996 with 813 hazardous). The
+final run will put every section on one data set and one run.
 
-**Build.** One transaction: `DROP TABLE`, `CREATE TABLE` from the schema file, one `INSERT … SELECT`, then a
-reconciliation (rows and hazardous rows against `serving_asteroid`) before `COMMIT`. Any error or mismatch rolls
-back and the previous table stays. Same `--run-time` and raw data give the same table.
+> **PENDING:** the `run_id` of the final run that built this table, so it can be matched with the model card's
+> `built_from_run_id` (section 10).
 
-**STOP checks in `validate.py`** (each one has a drill in `validate.py --self-test`):
+**Where it sits in the pipeline:** `ingest → load → clean → build_serving → build_training → validate → train_model`.
+It is its own step in `src/run_pipeline.py` (timeout 300 s, under 0.1 s today), logged in `pipeline_run` with its
+SUMMARY line, e.g. `SUMMARY training_asteroid=3472 hazardous=978 prediction_time=2026-10-18T00:00Z drill=0 seconds=0.03 ok=1`.
 
-| Check | Stops when |
+**Prediction time:** the pipeline's run time (`--run-time`, the same clock every step uses). That is the moment
+NASA's record has been retrieved and a triage score would be computed. Every row stores it in `prediction_time`.
+
+**Target:** `hazardous` (NASA's `is_potentially_hazardous_asteroid`, 0/1) from `serving_asteroid`, with
+`hazardous_flag` (ok / label_rule_mismatch, kept and flagged as in M3) and `label_retrieved_at`. On the 2026-12-07
+data **13 rows are `label_rule_mismatch`**: NASA's label disagrees with its own H/MOID rule. They are why even the
+perfect rule stops at recall 0.987 in the ceiling (section 7).
+
+**Features: source and time of each**
+
+| Feature | Source table | Known at (stored in the row) |
+|---|---|---|
+| `orbit_class` | serving_asteroid ← orbit_clean ← orbits | `orbit_determined_at` (orbits.orbit_determination_date), retrieved `orbit_retrieved_at` |
+| `eccentricity` | same | same |
+| `inclination_deg` | same | same |
+| `semi_major_axis_au` | same | same |
+| `perihelion_au` = a(1 − e) | same | same |
+| `n_earth_past` | approach_clean, Earth, quality ok + unusual_*, `timing_flag = 'past'` | approaches dated on or before `approaches_until` = date(prediction_time); newest one used: `last_approach_at` |
+| `mean_earth_velocity_past_km_s` | same approaches | same (NULL for the 34 asteroids with no past approach; the model imputes) |
+
+All of these are ≤ the prediction time (validate.py checks it, see below). Approaches use day granularity, as
+clean.py's M5 timing rule does: an approach on the run day counts as past (at most one day after the prediction
+time; on this data the newest is 2026-10-18T08:13Z for a 00:00Z run). Section 3 lists this as a known minor leak.
+
+The table holds every feature that passed the leakage audit. Which of these the model uses is in section 5 and the
+model card (section 10).
+
+**Removed for leakage (not in the table at all, see section 3):** `absolute_magnitude_h`, `moid_au`, diameter
+(they define the label: H ≤ 22.0 and MOID ≤ 0.05 AU); `closest_earth_km`, `closest_earth_ok_km`,
+`closest_earth_past_km`, `farthest_earth_km` (bounded by MOID, a proxy of the label's definition);
+`listing_limit_au` (NASA's undocumented 0.2 / 0.5 AU list, tied to how close the orbit comes);
+`is_sentry_object` (NASA's impact-monitoring list, decided after the hazard assessment);
+`n_earth`, `n_earth_predicted` (include NASA's forecasts of future approaches, not history known at prediction time).
+
+**Transaction:** `DROP TABLE IF EXISTS training_asteroid`, `CREATE TABLE … STRICT`, `INSERT … SELECT` and two
+reconciliation checks (rows = modellable serving rows, hazardous rows = modellable hazardous serving rows) run
+between one `BEGIN` and one `COMMIT`. Any error rolls back and exits 1, and the previous table stays. Tested by
+forcing a reconciliation failure: exit 1, `STATUS: FAILED (rolled back)`, the table still had its 3,472 rows from
+the earlier run. No value is formatted into SQL: the run time goes in as named parameters. The same `--run-time`
+on the same raw data gives an identical table (same hash on two builds).
+
+**STOP checks (src/validate.py, run after build_training and before train_model):**
+
+| STOP check | Fails when |
 |---|---|
-| Training table present | `training_asteroid` does not exist |
-| Training target valid | a row is not a valid unit, its target differs from the serving label or is not 0/1, a valid unit is missing, or a class is absent |
-| Training feature time | more than one prediction time or one after the run time; a label or orbit retrieved, or an orbit determined, after the prediction time; an approach after `approaches_until`; `n_earth_past` different from the serving layer's |
-| Training one row per asteroid | an `asteroid_key` or `source_id` on two rows, or a row for a duplicate NASA id |
+| Training target valid | a row is not a valid unit (no label, no orbit, not covered, not in serving_asteroid); a row's target differs from the serving label; a valid unit is missing; only one class is present |
+| Training feature time | more than one prediction time, or one after the run time; label or orbit retrieved after the prediction time; orbit determined after it, or not the orbit the row claims; an approach after `approaches_until` used; `n_earth_past` not equal to the serving layer's past count |
+| Training one row per asteroid | an `asteroid_key` or `source_id` on two rows; a row for a duplicate NASA id instead of its resolved asteroid |
+| Training table present | `training_asteroid` missing (build never committed it) |
 
-**Failure drill.** `PIPELINE_DRILL=training_future_approaches python src/run_pipeline.py --skip-ingest` makes the
-build count NASA's predicted future approaches as past; `validate.py`'s "Training feature time" must stop the run.
+`python src/validate.py --self-test` breaks each one on a copy of the database: 12/12 pass (9 earlier + 3 new:
+target flipped, orbit determined a day after the prediction time, one asteroid inserted twice).
 
-> **PENDING:** the drill's message and exit code, from a run with the schema file in place.
+**STOP drill (recorded in `ops/drills/m7_training_stop_drill.txt`):**
+`PIPELINE_DRILL=training_future_approaches` makes build_training count every listed Earth approach, NASA's
+future predictions included, as if it had already happened. The build itself completes (row counts are right);
+validate.py must catch it.
+
+```
+[STOP] Training feature time: 3,330 approach features using an approach after approaches_until (a NASA prediction); 3,330 n_earth_past not equal to the past approaches of the serving layer
+SUMMARY pass=14 warn=0 stop=1 info=2 status=STOP
+PIPELINE FAILED at src/validate.py with exit code 1 · run d0e95731 · run time 2026-10-18T00:00Z
+```
+
+validate.py exit code 1, runner exit code 1; train_model.py did not run. A normal run afterwards
+(`PIPELINE OK · 5 steps`) rebuilt the correct table.
 
 ---
 
@@ -118,6 +169,12 @@ No statistic is computed on the test set. Two points to keep in mind:
 - **The test set is scored on every pipeline run.** `train_model.py` is the last step of the daily run (PR #14),
   with the same split seed. That is fine as monitoring, but the model's settings must not be changed after looking
   at those test scores; otherwise the test set is no longer used once.
+
+**Known minor leak: same-day approaches.** Approaches are dated by day, as in clean.py's M5 timing rule, so an
+approach on the run day counts as past even if it happens later that day: at most one day after the prediction time
+(on Burak's run the newest is 2026-10-18T08:13Z for a 00:00Z run). `validate.py` allows the same day for the same
+reason. It can raise `n_earth_past` by at most one and shift the mean velocity slightly, for the few asteroids with a
+pass on the run day. We accept it: the effect is that small, and the approach data have no finer time to cut on.
 
 In the trial run no imputer had anything to do: the orbit columns are 0% NULL for asteroids with an orbit row
 (`validate.py`, M3).
