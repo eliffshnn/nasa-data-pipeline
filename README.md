@@ -310,11 +310,13 @@ nasa-data-pipeline/
 | `sql/queries/` | Stores analytical SQL queries |
 | `docs/sources.md` | Documents data sources and provenance |
 | `src/clean.py`, `src/clean_config.py` | Build the cleaned tables (M3) |
-| `src/validate.py` | PASS / WARN / STOP checks on the cleaned and serving tables; `--self-test` breaks each STOP on purpose |
+| `src/validate.py` | PASS / WARN / STOP checks on the cleaned, serving and training tables; `--self-test` breaks each STOP on purpose |
 | `src/run_pipeline.py`, `src/monitor.py` | One command for every step; daily health check (M5) |
 | `src/build_serving.py`, `sql/serving_schema.sql` | Build the serving tables from the cleaned tables (M6) |
 | `src/measure.py` | Sizes, query plans and times for docs/design.md, read-only (M6) |
 | `src/compare_snapshots.py` | Compares raw retrievals to find attributes that change (M6) |
+| `src/build_training.py` | Builds the training table `training_asteroid` from the serving layer (M7) |
+| `src/uncertainty.py` | Paired bootstrap of model vs best baseline on the test set (M7) |
 | `ops/` | Cron schedule, wrapper scripts and drills (M5) |
 
 
@@ -982,7 +984,7 @@ inside one transaction (dropped and recreated; on any error the previous tables 
 python src/run_pipeline.py --skip-ingest     # load -> clean -> build_serving -> validate, from data/raw
 python src/build_serving.py                  # the serving step alone
 python src/validate.py                       # all checks, incl. 6 on the serving tables; exit 1 on any STOP
-python src/validate.py --self-test           # breaks each of the 9 STOP checks on a copy; must be 9/9
+python src/validate.py --self-test           # breaks each of the 12 STOP checks on a copy; must be 12/12
 python src/measure.py                        # sizes, plans and times quoted in docs/design.md (read-only)
 sqlite3 data/asteroids.db < sql/queries/serving_q1_gap.sql
 ```
