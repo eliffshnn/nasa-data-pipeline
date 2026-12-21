@@ -1,0 +1,81 @@
+# M7 STOP drill: future approaches counted as past (PIPELINE_DRILL=training_future_approaches)
+# command (Windows cmd): set PIPELINE_DRILL=training_future_approaches
+#   then: python src/run_pipeline.py --skip-ingest --run-time 2026-10-18T00:00Z
+# runner exit code: 1
+
+[runner] >>> src/build_training.py (timeout 300 s)
+prediction time: 2026-10-18T00:00Z (approaches counted up to 2026-10-18)
+DRILL ON (PIPELINE_DRILL=training_future_approaches): counting future approaches as past
+  OK     training rows = modellable serving_asteroid rows: 3,472 (expected 3,472)
+  OK     hazardous rows = modellable hazardous serving_asteroid rows: 978 (expected 978)
+training_asteroid: 3,472 rows, 978 hazardous (28.2%)
+STATUS: COMPLETE
+SUMMARY training_asteroid=3472 hazardous=978 prediction_time=2026-10-18T00:00Z drill=1 seconds=0.04 ok=1
+[runner] <<< src/build_training.py exit 0
+[runner] >>> src/validate.py (timeout 300 s)
+
+============================================================
+NASA ASTEROID DATA PIPELINE - VALIDATION · run time 2026-10-18T00:00Z
+============================================================
+  asteroids: 5,033 | asteroid_clean: 5,033
+  orbits: 5,000 | orbit_clean: 5,000
+  approaches: 150,936 | approach_clean: 150,936
+[PASS] Row count equality: All raw and clean counts match
+  asteroid_clean: 0 impossible values
+  orbit_clean: 0 impossible values
+  approach_clean: 0 impossible values
+[PASS] Impossible values: No impossible values detected
+[PASS] Foreign key integrity: foreign_key_check returned no violations
+  Missingness ratios:
+    asteroid_clean.designation: 0/5,033 (0.00%)
+    asteroid_clean.absolute_magnitude_h: 0/5,033 (0.00%)
+    asteroid_clean.is_potentially_hazardous: 0/5,033 (0.00%)
+    orbit_clean.eccentricity: 0/5,000 (0.00%)
+    orbit_clean.inclination: 0/5,000 (0.00%)
+    orbit_clean.semi_major_axis: 0/5,000 (0.00%)
+    orbit_clean.minimum_orbit_intersection: 0/5,000 (0.00%)
+    orbit_clean.orbit_uncertainty: 0/5,000 (0.00%)
+    approach_clean.orbiting_body: 0/150,936 (0.00%)
+    approach_clean.miss_distance_km: 0/150,936 (0.00%)
+    approach_clean.relative_velocity_km_s: 0/150,936 (0.00%)
+[PASS] Missingness: every cleaned column at most 2% NULL
+[PASS] Freshness: newest retrieved_at 2026-10-17T13:32:21.602341Z, 10.5 h before run time 2026-10-18T00:00Z (limit 36 h)
+  Standardised body names: 16,125
+  Resolved duplicate identities: 3
+[PASS] Mapping completeness: All approach body names are mapped
+[INFO] Coverage: earth_approaches 4,157; no_approach_in_source 305; no_earth_approach 571; past 66,663; predicted 84,273; feed-only asteroids without designation or orbit 33
+  -- serving layer (M6) --
+[PASS] Serving tables present: serving_asteroid 5,030 rows, serving_earth_decade 65 rows
+  ok: serving_asteroid rows = resolved asteroids: 5,030 vs core 5,030
+  ok: SUM(n_earth) = Earth approaches: 106,099 vs core 106,099
+  ok: SUM(n_earth_past) = past Earth approaches: 47,451 vs core 47,451
+  ok: SUM(n_earth_unusual) = unusual Earth approaches: 999 vs core 999
+  ok: SUM(n_approaches) by decade = labelled Earth approaches: 106,099 vs core 106,099
+  ok: SUM(sum_miss_km) by decade = total miss distance: 3,945,392,597,375 vs core 3,945,392,597,375
+[PASS] Serving reconciliation: 6 totals equal the core tables
+[PASS] Serving exactly once: 0 rows in each of 5 checks
+[PASS] Serving orphans: 0 rows in each of 4 checks
+[PASS] Serving additive parts: 0 rows in each of 3 checks
+  feed-only asteroids with one Earth approach, not judged: 30
+[PASS] Serving coverage: 3,472 of 4,124 asteroids with an orbit and an Earth approach have >= 3 (84.2%, WARN below 80%); complete decades 30 of 30
+  -- training table (M7) --
+  training_asteroid: 3,472 rows, 978 hazardous
+[PASS] Training target valid: 0 rows in each of 4 checks
+  approach features using an approach after approaches_until (a NASA prediction): 3,330
+  n_earth_past not equal to the past approaches of the serving layer: 3,330
+[STOP] Training feature time: 3,330 approach features using an approach after approaches_until (a NASA prediction); 3,330 n_earth_past not equal to the past approaches of the serving layer
+[PASS] Training one row per asteroid: 0 rows in each of 3 checks
+[INFO] Volume: rows_added=0; manual run, not judged
+
+------------------------------------------------------------
+VALIDATION SUMMARY
+------------------------------------------------------------
+PASS: 14
+WARN: 0
+STOP: 1
+INFO: 2
+
+STATUS: STOP
+SUMMARY pass=14 warn=0 stop=1 info=2 status=STOP
+[runner] <<< src/validate.py exit 1
+PIPELINE FAILED at src/validate.py with exit code 1 · run d0e95731 · run time 2026-10-18T00:00Z
